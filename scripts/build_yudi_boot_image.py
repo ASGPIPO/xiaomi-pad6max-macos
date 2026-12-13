@@ -70,6 +70,7 @@ def main() -> int:
     ap.add_argument("--root-policies", required=True, type=Path)
     ap.add_argument("--trustcache", required=True, type=Path)
     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional packed Data seed (scratch-data.img)")
+    ap.add_argument("--gpu-addon", type=Path, default=None, help="Optional NGPUADD2 addon (boot-shims.bin)")
     ap.add_argument("--mkbootimg", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--size-mib", type=int, default=0, help="FAT32 payload size in MiB (0 = auto)")
@@ -113,6 +114,10 @@ def main() -> int:
         (payloads / "kernel.macho.adt").write_bytes(args.adt.read_bytes())
         (payloads / "kernel.macho.vroot").write_bytes(args.root_policies.read_bytes())
         (payloads / "kernel.macho.trustcache").write_bytes(args.trustcache.read_bytes())
+        if args.gpu_addon is not None:
+            if not args.gpu_addon.is_file():
+                raise SystemExit(f"ERROR: missing gpu addon {args.gpu_addon}")
+            (payloads / "kernel.macho.gpuaddon").write_bytes(args.gpu_addon.read_bytes())
         initrd_line = ""
         if args.data_ramdisk is not None:
             if not args.data_ramdisk.is_file():
