@@ -197,7 +197,12 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_stats[20];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_pipes[54];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n",
+                  "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_fences_detail(void) { return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void native_adreno_register_display_wake(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_surface_fence(void) { return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int native_gpu_trace_enabled(void) { return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void native_gpu_trace_record(void) {}\n",
                   encoding="utf-8",
               )
               clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
