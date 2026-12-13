@@ -143,7 +143,8 @@ jobs:
                   "    (void)pid; (void)name; (void)status;\n"
                   "}\n"
                   "volatile int native_owner_root_accepted = 0;\n"
-                  "volatile int32_t native_owner_root_mount_device = -1;\n",
+                  "volatile int32_t native_owner_root_mount_device = -1;\n"
+                  "__attribute__((used)) uint32_t unixnu_kernel_stack_shift = 15;\n",
                   encoding="utf-8",
               )
               clang = subprocess.check_output(
