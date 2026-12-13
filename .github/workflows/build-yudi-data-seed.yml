@@ -1,0 +1,87 @@
+name: yudi macOS 27.3 (26C5035r) Data Seed Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build-data-seed:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout UniXNU core (with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Install tools (ipsw, zstd)
+        run: |
+          brew install zstd blacktop/tap/ipsw
+
+      - name: Extract OS image and build packed macOS 26C5035r Data seed (scratch-data.img)
+        working-directory: UniXNU
+        run: |
+          mkdir -p out/data-seed
+          python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from unixnu.ipsw import Ipsw
+          from types import SimpleNamespace
+
+          # Fetch & decrypt 26C5035r OS image via UniXNU's official Ipsw helper
+          url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          ctx = SimpleNamespace(
+              profile={
+                  "ipsw": {"url": url, "build": "26C5035r", "device": "Mac17,11"},
+                  "root": {
+                      "os_image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
+                      "os_volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
+                  },
+              },
+              board={},
+              args=SimpleNamespace(ipsw=None),
+              out=Path("out").resolve(),
+              work=Path("out/data-seed").resolve(),
+              logs=Path("out/data-seed/logs").resolve(),
+          )
+          ctx.logs.mkdir(parents=True, exist_ok=True)
+          ipsw = Ipsw(ctx)
+          os_dmg = ipsw.disk_image("OS")
+          print("OS_DMG=" + str(os_dmg))
+          Path("out/data-seed/os_dmg.txt").write_text(str(os_dmg))
+          PY
+          OS_DMG=$(cat out/data-seed/os_dmg.txt)
+          sudo python3 scripts/make-macos-data-seed.py \
+            "$OS_DMG" \
+            out/data-seed/scratch-data.img \
+            --gib 200 \
+            --skip-setup \
+            --user yudi:1234 \
+            --real-name "Yudi Pad" \
+            --auto-login \
+            --volume-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46
+          ls -lh out/data-seed/scratch-data.img
+          shasum -a 256 out/data-seed/scratch-data.img > out/data-seed/SHA256SUMS.txt
+
+      - name: Upload scratch-data.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-macos-26C5035r-data-seed
+          path: |
+            UniXNU/out/data-seed/scratch-data.img
+            UniXNU/out/data-seed/SHA256SUMS.txt
+          retention-days: 7
