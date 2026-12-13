@@ -150,6 +150,8 @@ jobs:
                   "#include <stdint.h>\n"
                   "#include <stddef.h>\n"
                   "__attribute__((weak)) void sheng_touch_trace_freeze(void) {}\n"
+                  "__attribute__((weak)) void boot_cache_input_capture(void) {}\n"
+                  "__attribute__((weak)) int native_gpu_role_thread(void) { return 0; }\n"
                   "__attribute__((weak)) size_t sheng_cpufreq_snapshot_text(char *b, size_t n) { (void)b; (void)n; return 0; }\n"
                   "__attribute__((weak)) size_t sheng_cpufreq_lut_snapshot_copy(void *b, size_t n) { (void)b; (void)n; return 0; }\n"
                   "__attribute__((weak)) int nw_awdl_diag_rxcfg(void) { return 0; }\n"
