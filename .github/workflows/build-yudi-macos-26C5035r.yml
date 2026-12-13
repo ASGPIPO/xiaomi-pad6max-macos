@@ -120,6 +120,51 @@ jobs:
           cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
           cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
 
+          cat > yudi-device/scripts/build-yudi-diag-stubs.py <<'PY'
+          #!/usr/bin/env python3
+          """Provide weak stubs for multi-line weak_import diagnostic counters in BootLog.c."""
+          import argparse, subprocess
+          from pathlib import Path
+
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--tree", default=".")
+              args, _ = ap.parse_known_args()
+              out = Path(args.tree).resolve() / "build" / "yudi-diag-stubs"
+              out.mkdir(parents=True, exist_ok=True)
+              src = out / "YudiDiagStubs.c"
+              obj = out / "YudiDiagStubs.o"
+              arc = out / "libYudiDiagStubs.a"
+              src.write_text(
+                  "#include <stdint.h>\n"
+                  "__attribute__((weak)) void sheng_touch_trace_freeze(void) {}\n"
+                  "__attribute__((weak)) volatile uint32_t vt_paravirt_stage = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_paravirt_opens = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_paravirt_messages = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_paravirt_refused = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_sessions = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_frames_in = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_frames_out = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_frames_dropped = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_errors = 0;\n"
+                  "__attribute__((weak)) volatile uint32_t vt_host_error_stage = 0;\n"
+                  "__attribute__((weak)) volatile int32_t vt_host_error_value = 0;\n",
+                  encoding="utf-8",
+              )
+              clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+              ar = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True).strip()
+              sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+              subprocess.check_call([clang, "-arch", "arm64e", "-isysroot", sdk, "-ffreestanding", "-fno-stack-protector", "-Os", "-c", str(src), "-o", str(obj)])
+              arc.unlink(missing_ok=True)
+              subprocess.check_call([ar, "rcs", str(arc), str(obj)])
+              print(f"Built {arc}")
+              return 0
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          chmod +x yudi-device/scripts/build-yudi-diag-stubs.py
+
           cat > yudi-device/feeds.toml <<'TOML'
           # xnu-12377 patch base (SM8550 GPU/Wi-Fi stay off on yudi; UFS 0x1d84000 + VROOTB01 + RamBlock enabled).
           [[source]]
@@ -161,7 +206,8 @@ jobs:
             "component:ShengUfs",
             "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
             "component:RamBlock",
-            "component:AppleKeyStoreState"
+            "component:AppleKeyStoreState",
+            "build-yudi-diag-stubs.py"
           ]
           TOML
 
@@ -172,7 +218,7 @@ jobs:
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
           CONFIG_XNU_DT_PANIC_REGION=y
           CONFIG_XNU_ARMVIRT_PLATFORM=n
-          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
+          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/yudi-diag-stubs/libYudiDiagStubs.a"
           CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
           CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
           CONFIG_XNU_SOURCE_STORAGE=y
