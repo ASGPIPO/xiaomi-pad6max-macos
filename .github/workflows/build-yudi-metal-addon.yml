@@ -35,7 +35,9 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
           glslc --version
-          rustup component add rust-src
+          rustup toolchain install 1.98.0-aarch64-apple-darwin --component rust-src
+          rustup component add rust-src --toolchain 1.98.0-aarch64-apple-darwin || true
+          rustup component add rust-src || true
 
       - name: Build macOS 27.3 NativeAdrenoMetal.bundle + Turnip + desktop-addon.bin
         working-directory: UniXNU
