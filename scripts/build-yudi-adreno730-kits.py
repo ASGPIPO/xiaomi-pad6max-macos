@@ -235,7 +235,7 @@ for source in sources:
         sys.exit(str(source) + ':\n' + result.stderr[-2500:])
     objects.append(obj)
 
-# 4. Embed A730 GMU and SQE firmware as strong definitions (zap stays weak/empty for gpu-zap=0)
+# 4. Embed A730 GMU and SQE firmware as strong definitions (empty zap symbol for gpu-zap=0)
 assembly = ['.section __DATA_CONST,__const']
 for label, key in [('_native_adreno_firmware_image', 'qcom/gmu_gen70000.bin'),
                    ('_native_adreno_sqe_firmware_image', 'qcom/a730_sqe.fw')]:
@@ -244,6 +244,10 @@ for label, key in [('_native_adreno_firmware_image', 'qcom/gmu_gen70000.bin'),
         '.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
         '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label,
     ]
+assembly += [
+    '.p2align 3', '.globl _native_adreno_zap_image', '_native_adreno_zap_image:', '.byte 0',
+    '.p2align 3', '.globl _native_adreno_zap_image_size', '_native_adreno_zap_image_size:', '.quad 0',
+]
 (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', out / 'firmware.S',
                 '-o', out / 'firmware.o'], check=True)

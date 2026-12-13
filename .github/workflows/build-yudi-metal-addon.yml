@@ -29,10 +29,14 @@ jobs:
 
       - name: Install Mesa/Turnip build dependencies
         run: |
-          brew install bison glslang ninja pkgconf
+          brew install bison glslang llvm ninja pkgconf
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
+          /opt/homebrew/opt/llvm/bin/llvm-as --version
+          rustc --version || true
+          cargo --version || true
 
       - name: Build macOS 27.3 NativeAdrenoMetal.bundle + Turnip + desktop-addon.bin
         working-directory: UniXNU
