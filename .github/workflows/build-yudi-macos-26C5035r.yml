@@ -121,6 +121,7 @@ jobs:
           cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
           cp UniXNU-sheng/scripts/legacy-display-26C5035r.json yudi-device/scripts/
           cp UniXNU-sheng/scripts/software-aes-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/net-ether-26C5035r.json yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
           chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py
 
@@ -205,7 +206,8 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void native_adreno_register_display_wake(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_surface_fence(void) { return 0; }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int native_gpu_trace_enabled(void) { return 0; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void native_gpu_trace_record(void) {}\n",
+                  "__attribute__((weak, visibility(\"hidden\"))) void native_gpu_trace_record(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\n",
                   encoding="utf-8",
               )
               import json
