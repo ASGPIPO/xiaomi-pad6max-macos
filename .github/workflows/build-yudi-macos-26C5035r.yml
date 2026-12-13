@@ -119,6 +119,10 @@ jobs:
           cp -r UniXNU-sheng/package/* yudi-device/package/
           cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
           cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
+          cp UniXNU-sheng/scripts/legacy-display-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/software-aes-26C5035r.json yudi-device/scripts/
+          cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
+          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py
 
           cat > yudi-device/package/BootDiagExport.c <<'C'
           #include <stdint.h>
@@ -168,7 +172,32 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_frames_dropped = 0;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_errors = 0;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_error_stage = 0;\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) volatile int32_t vt_host_error_value = 0;\n",
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile int32_t vt_host_error_value = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void native_hid_input_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void native_touch_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_cpufreq_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_level_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_board_clock_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_gpu_pool_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_gpu_power_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_video_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_wifi_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_bluetooth_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_usb_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_ethernet_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_buttons_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_backlight_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_keyboard_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_sleep_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_dpu_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_stats[20];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_pipes[54];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n",
                   encoding="utf-8",
               )
               clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
@@ -206,7 +235,7 @@ jobs:
           description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): Stage-2 XNU 12377.121.6 with UFS (0x1d84000) + VROOTB01 + RamBlock + AppleKeyStoreState"
 
           [components]
-          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "AppleKeyStoreState", "VerifiedRoot"]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "VerifiedRoot"]
 
           [userdata]
           first_lba = 3413504
@@ -227,12 +256,13 @@ jobs:
             "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
             "component:RamBlock",
             "component:AppleKeyStoreState",
+            "build-yudi-legacy-display-27.py",
             "build-yudi-diag-stubs.py"
           ]
           TOML
 
           cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
-          # Xiaomi Pad 6 Max 14 (yudi) Stage-2 XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+          # Xiaomi Pad 6 Max 14 (yudi) Stage-2B XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
           # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
           CONFIG_XNU_BUILD_ARCHIVES=y
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
@@ -251,7 +281,7 @@ jobs:
           CONFIG_XNU_OWNER_DATA_MOUNT=y
           CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
           CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
-          CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+          CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
           CONFIG_XNU_NATIVE_ADRENO=n
           CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
           CFG
