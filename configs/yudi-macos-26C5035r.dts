@@ -102,25 +102,20 @@
         ranges;
 
         intc: interrupt-controller@17100000 {
+            device_type = "interrupt-controller";
             compatible = "arm,gic-v3";
-            unixnu,adt-name = "aic";
+            unixnu,adt-name = "intc";
             #interrupt-cells = <3>;
             interrupt-controller;
             #redistributor-regions = <1>;
             redistributor-stride = <0x0 0x40000>;
             reg = <0x0 0x17100000 0x0 0x10000>,
                   <0x0 0x17180000 0x0 0x200000>;
-            interrupts = <1 9 8>;
         };
 
         timer {
             compatible = "arm,armv8-timer";
             unixnu,adt-name = "timer";
-            interrupt-parent = <&intc>;
-            interrupts = <1 13 0xff08>,
-                         <1 14 0xff08>,
-                         <1 11 0xff08>,
-                         <1 12 0xff08>;
             clock-frequency = <19200000>;
         };
     };

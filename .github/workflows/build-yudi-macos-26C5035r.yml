@@ -71,6 +71,12 @@ jobs:
           path: UniXNU
           submodules: recursive
 
+      - name: Checkout UniXNU-sheng reference (package + xnu-12377 storage patches)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          path: UniXNU-sheng
+
       - name: Install macOS kernel build dependencies
         run: |
           brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
@@ -89,7 +95,7 @@ jobs:
               subprocess.check_output(["xcodebuild", "-version"])
               + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
           )
-          key = "yudi-macos27-xnu12377-v1-" + hashlib.sha256(version).hexdigest()[:16]
+          key = "yudi-macos27-xnu12377-s2-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
               out.write(f"key={key}\n")
           PY
@@ -109,10 +115,13 @@ jobs:
 
       - name: Stage yudi macOS 27.3 (26C5035r) device definition
         run: |
-          mkdir -p yudi-device/configs yudi-device/scripts
+          mkdir -p yudi-device/configs yudi-device/scripts/policies/macos-27.3-26C5035r yudi-device/package yudi-device/patches/xnu-12377
+          cp -r UniXNU-sheng/package/* yudi-device/package/
+          cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
+          cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
+
           cat > yudi-device/feeds.toml <<'TOML'
-          # xnu-12377 patch base (all SM8550 hooks stay compiled out on yudi via XNU_SHENG_PMGR=0);
-          # OS profile macos-27.3-26C5035r supplies xnu-12377.121.6 and macOS 26.5 OSS headers.
+          # xnu-12377 patch base (SM8550 GPU/Wi-Fi stay off on yudi; UFS 0x1d84000 + VROOTB01 + RamBlock enabled).
           [[source]]
           name = "sm8550"
           kind = "soc"
@@ -120,75 +129,19 @@ jobs:
           commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
           TOML
 
-          cat > yudi-device/scripts/build-yudi-board-runtime.py <<'PY'
-          #!/usr/bin/env python3
-          """Build libYudiBoardRuntime.a providing yudi board link symbols for XNU 12377.121.6."""
-          import argparse, os, subprocess, sys
-          from pathlib import Path
-
-          def main() -> int:
-              ap = argparse.ArgumentParser()
-              ap.add_argument("--tree", default=".")
-              args, _ = ap.parse_known_args()
-              tree = Path(args.tree).resolve()
-              out_dir = tree / "build" / "yudi-board-runtime"
-              out_dir.mkdir(parents=True, exist_ok=True)
-              src = out_dir / "YudiBoardRuntime.c"
-              obj = out_dir / "YudiBoardRuntime.o"
-              archive = out_dir / "libYudiBoardRuntime.a"
-              src.write_text(
-                  "#include <stdint.h>\n"
-                  "void (*arm64_platform_sleep_hook)(int boot_cpu) = 0;\n"
-                  "void native_exit_trace(int pid, const char *name, int status) {\n"
-                  "    (void)pid; (void)name; (void)status;\n"
-                  "}\n"
-                  "volatile int native_owner_root_accepted = 0;\n"
-                  "volatile int32_t native_owner_root_mount_device = -1;\n"
-                  "__attribute__((used)) uint32_t unixnu_kernel_stack_shift = 15;\n",
-                  encoding="utf-8",
-              )
-              clang = subprocess.check_output(
-                  ["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True
-              ).strip()
-              ar = subprocess.check_output(
-                  ["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True
-              ).strip()
-              sdk = subprocess.check_output(
-                  ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True
-              ).strip()
-              subprocess.check_call([
-                  clang,
-                  "-arch", "arm64e",
-                  "-isysroot", sdk,
-                  "-ffreestanding",
-                  "-fno-stack-protector",
-                  "-Os",
-                  "-c", str(src),
-                  "-o", str(obj),
-              ])
-              if archive.exists():
-                  archive.unlink()
-              subprocess.check_call([ar, "rcs", str(archive), str(obj)])
-              print(f"Built {archive} ({archive.stat().st_size} bytes)")
-              return 0
-
-          if __name__ == "__main__":
-              raise SystemExit(main())
-          PY
-          chmod +x yudi-device/scripts/build-yudi-board-runtime.py
-
           cat > yudi-device/board.toml <<'TOML'
           schema_version = 2
 
           [board]
           name = "yudi"
           soc = "SM8475"
+          kit = "sheng"
           soc_source = "sm8550"
           os_profile = "macos-27.3-26C5035r"
-          description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 (26C5035r) kernel build"
+          description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): Stage-2 XNU 12377.121.6 with UFS (0x1d84000) + VROOTB01 + RamBlock + AppleKeyStoreState"
 
           [components]
-          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink"]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "AppleKeyStoreState", "VerifiedRoot"]
 
           [userdata]
           first_lba = 3413504
@@ -198,28 +151,42 @@ jobs:
           [kernel]
           defconfig = "yudi_macos27_defconfig"
           config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
-          patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series"]
+          patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
           archives = [
             "build-corecrypto-14.py",
             "build-corecrypto-14.py --namespace",
             "component:ArmDTPlatform",
             "component:ArmCpu",
             "build-libpthread-kernel.py",
-            "build-yudi-board-runtime.py"
+            "component:ShengUfs",
+            "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
+            "component:RamBlock",
+            "component:AppleKeyStoreState"
           ]
           TOML
 
           cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
-          # Xiaomi Pad 6 Max 14 (yudi) XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+          # Xiaomi Pad 6 Max 14 (yudi) Stage-2 XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
           # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
           CONFIG_XNU_BUILD_ARCHIVES=y
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
           CONFIG_XNU_DT_PANIC_REGION=y
           CONFIG_XNU_ARMVIRT_PLATFORM=n
-          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/yudi-board-runtime/libYudiBoardRuntime.a"
+          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
           CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
-          CONFIG_XNU_NATIVE_RAM_BLOCK=n
-          CONFIG_XNU_OWNER_DATA_MOUNT=n
+          CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+          CONFIG_XNU_SOURCE_STORAGE=y
+          CONFIG_XNU_OWNER_ROOT_AUDIT=y
+          CONFIG_XNU_OWNER_ROOT_TRUST=y
+          CONFIG_XNU_NATIVE_RAM_BLOCK=y
+          CONFIG_XNU_OWNER_CACHE_MOUNT=y
+          CONFIG_XNU_OWNER_CACHE_STARTUP=y
+          CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+          CONFIG_XNU_OWNER_DATA_MOUNT=y
+          CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+          CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
+          CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+          CONFIG_XNU_NATIVE_ADRENO=n
           CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
           CFG
 

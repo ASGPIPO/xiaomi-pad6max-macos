@@ -1,0 +1,10 @@
+{
+  "volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
+  "image_bytes": 14493417472,
+  "image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
+  "generation": 1,
+  "blocks_verified": 3538432,
+  "trusted_key_sha256": "d77537c99b8f9cde6705de32ecea2278ffd93d1ed47894f5f6525f1f06427dd1",
+  "real_c_signature_and_block_verification": true,
+  "original_image_modified": false
+}
