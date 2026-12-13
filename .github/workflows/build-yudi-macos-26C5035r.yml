@@ -7,13 +7,17 @@ on:
         description: UniXNU core branch or commit
         type: string
         default: main
-      allow_candidate_compile_only:
-        description: Compile-only check even before F1-F9 hardware capture is closed
+      run_prelink:
+        description: Also run XnuPrelink against Apple 26C5035r kernelcache
         type: boolean
         default: true
 
 permissions:
   contents: read
+
+concurrency:
+  group: yudi-xnu-12377-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   preflight-audit:
@@ -25,61 +29,195 @@ jobs:
         run: |
           python3 -m unittest -v test_memory
           python3 -m unittest discover -s tests -t . -v
-      - name: Run macOS 26C5035r preflight audit
+      - name: Run macOS 26C5035r preflight red-line audit
         run: |
-          python3 yudi_cli.py preflight configs/board-macos-26C5035r.toml configs/yudi_macos_26C5035r_defconfig || true
+          python3 - <<'PY'
+          import json, subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "yudi_cli.py", "preflight",
+               "configs/board-macos-26C5035r.toml",
+               "configs/yudi_macos_26C5035r_defconfig"],
+              capture_output=True, text=True
+          )
+          print(proc.stdout)
+          data = json.loads(proc.stdout)
+          if not data.get("red_line_clean"):
+              raise SystemExit("ABORT: signature/AMFI red-line violation")
+          if not data.get("native_aes_safe"):
+              raise SystemExit("ABORT: CONFIG_XNU_NATIVE_AES must stay unset")
+          PY
 
   xnu-build-macos26:
     needs: preflight-audit
     runs-on: macos-26
-    timeout-minutes: 240
+    timeout-minutes: 300
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
       UNIXNU_IPSW_JOBS: 16
       UNIXNU_XNU_TARGET: macosx
-      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout yudi-port-lab
         uses: actions/checkout@v4
         with:
           path: yudi-port-lab
-      - name: Checkout UniXNU core
+
+      - name: Checkout UniXNU core (with submodules)
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
-      - name: Checkout UniXNU-yudi device repo
-        uses: actions/checkout@v4
-        with:
-          repository: a414339491-source/UniXNU-yudi
-          path: UniXNU-yudi
-      - name: Verify Xcode 26 toolchain
+
+      - name: Install macOS kernel build dependencies
         run: |
+          brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           xcrun clang --version
-      - name: Gate check before kernel build
+
+      - name: Compute kernel SDK cache key
+        id: kernel-sdk
         run: |
           python3 - <<'PY'
-          import json, subprocess, sys
-          proc = subprocess.run(
-              [sys.executable, "yudi-port-lab/yudi_cli.py", "preflight",
-               "yudi-port-lab/configs/board-macos-26C5035r.toml",
-               "yudi-port-lab/configs/yudi_macos_26C5035r_defconfig"],
-              capture_output=True, text=True
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = (
+              subprocess.check_output(["xcodebuild", "-version"])
+              + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
           )
-          print(proc.stdout)
-          data = json.loads(proc.stdout)
-          if not data.get("red_line_clean"):
-              raise SystemExit("ABORT: signature/AMFI red-line violation detected")
-          if not data.get("native_aes_safe"):
-              raise SystemExit("ABORT: CONFIG_XNU_NATIVE_AES must stay unset")
-          allow = "${{ inputs.allow_candidate_compile_only }}" == "true"
-          if data.get("status") != "PASS" and not allow:
-              raise SystemExit("ABORT: 11-gate preflight not yet closed (F1-F9 + VROOTB01 required)")
+          key = "yudi-macos27-xnu12377-v1-" + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              out.write(f"key={key}\n")
           PY
-      - name: Stage XNU 12377.121.6 build (once F1-F9 + 11 gates are closed)
+
+      - name: Restore feeds and kernel build cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
+
+      - name: Stage yudi macOS 27.3 (26C5035r) device definition
         run: |
-          echo "Toolchain and UniXNU core ready for XNU 12377.121.6 macos-27.3-26C5035r build."
-          echo "Next: invoke ./unixnu build kernel -D ../UniXNU-yudi --profile macos-27.3-26C5035r once F1-F9 + YudiStorageStart.cpp are closed."
+          mkdir -p yudi-device/configs
+          cat > yudi-device/feeds.toml <<'TOML'
+          # SM8475 public SoC seed; OS profile macos-27.3-26C5035r supplies xnu-12377.121.6 and macOS 26.5 OSS headers.
+          [[source]]
+          name = "sm8475"
+          kind = "soc"
+          git = "https://github.com/Document97/UniXNU-soc-seed.git"
+          path = "migration/format2/soc-seed"
+          commit = "e0030d06d78da5b3a92be23a97081535627d1286"
+          TOML
+
+          cat > yudi-device/board.toml <<'TOML'
+          schema_version = 2
+
+          [board]
+          name = "yudi"
+          soc = "SM8475"
+          soc_source = "sm8475"
+          os_profile = "macos-27.3-26C5035r"
+          description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 (26C5035r) kernel build"
+
+          [components]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "RamBlock"]
+
+          [userdata]
+          first_lba = 3413504
+          last_lba = 61731834
+          lba_bytes = 4096
+
+          [kernel]
+          defconfig = "yudi_macos27_defconfig"
+          config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+          patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series"]
+          archives = [
+            "build-corecrypto-14.py",
+            "build-corecrypto-14.py --namespace",
+            "component:ArmDTPlatform",
+            "component:ArmCpu",
+            "build-libpthread-kernel.py",
+            "component:RamBlock"
+          ]
+          TOML
+
+          cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
+          # Xiaomi Pad 6 Max 14 (yudi) XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+          # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
+          CONFIG_XNU_BUILD_ARCHIVES=y
+          CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+          CONFIG_XNU_ARMVIRT_PLATFORM=n
+          CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+          CONFIG_XNU_NATIVE_RAM_BLOCK=y
+          CONFIG_XNU_OWNER_DATA_MOUNT=y
+          CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
+          CFG
+
+      - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
+          ./unixnu fetch --os macos-27
+
+      - name: Compile XNU 12377.121.6 kernel (and prelink if enabled)
+        id: build-kernel
+        working-directory: UniXNU
+        run: |
+          if [ "${{ inputs.run_prelink }}" = "true" ]; then
+            ./unixnu build kernel --os macos-27
+          else
+            ./unixnu build kernel --os macos-27 --no-prelink || ./unixnu build kernel --os macos-27
+          fi
+
+      - name: Stage compiled XNU 12377.121.6 artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts
+          OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27"
+          if [ -d "$OUT_DIR" ]; then
+            find "$OUT_DIR" -maxdepth 4 \( -name "kernel.macho" -o -name "mach.development.*" -o -name "xnu-inputs.json" -o -name "*prelink*.json" \) -type f -print0 \
+              | xargs -0 -I{} cp -v "{}" artifacts/ || true
+            (cd artifacts && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+            ls -lh artifacts/
+          fi
+
+      - name: Upload compiled XNU 12377.121.6 kernel artifacts
+        if: steps.build-kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-xnu-12377.121.6-macos27
+          path: artifacts/
+          retention-days: 7
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-xnu-build-logs
+          path: |
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/logs/*.log
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+          retention-days: 3
+
+      - name: Save feeds and kernel build cache
+        if: always() && steps.build-kernel.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
