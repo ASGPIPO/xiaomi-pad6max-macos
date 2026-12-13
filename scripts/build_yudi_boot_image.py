@@ -69,6 +69,7 @@ def main() -> int:
     ap.add_argument("--adt", required=True, type=Path)
     ap.add_argument("--root-policies", required=True, type=Path)
     ap.add_argument("--trustcache", required=True, type=Path)
+    ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional packed Data seed (scratch-data.img)")
     ap.add_argument("--mkbootimg", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--size-mib", type=int, default=0, help="FAT32 payload size in MiB (0 = auto)")
@@ -112,6 +113,12 @@ def main() -> int:
         (payloads / "kernel.macho.adt").write_bytes(args.adt.read_bytes())
         (payloads / "kernel.macho.vroot").write_bytes(args.root_policies.read_bytes())
         (payloads / "kernel.macho.trustcache").write_bytes(args.trustcache.read_bytes())
+        initrd_line = ""
+        if args.data_ramdisk is not None:
+            if not args.data_ramdisk.is_file():
+                raise SystemExit(f"ERROR: missing data ramdisk {args.data_ramdisk}")
+            (payloads / "scratch-data.img").write_bytes(args.data_ramdisk.read_bytes())
+            initrd_line = 'initrd = "Payloads/scratch-data.img"\n'
 
         unixnu_toml = (
             "version = 1\n"
@@ -125,6 +132,7 @@ def main() -> int:
             'title = "macOS 27.3 (26C5035r) - Xiaomi Pad 6 Max 14 (yudi)"\n'
             'type = "xnu"\n'
             'path = "Payloads/kernel.macho"\n'
+            f"{initrd_line}"
             f'args = "{args.kernel_args}"\n'
             "[[entry]]\n"
             'id = "reset"\n'

@@ -255,6 +255,7 @@ jobs:
             "component:ShengUfs",
             "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
             "component:RamBlock",
+            "component:SoftwareAES",
             "component:AppleKeyStoreState",
             "build-yudi-legacy-display-27.py",
             "build-yudi-diag-stubs.py"
