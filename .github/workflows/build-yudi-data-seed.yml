@@ -45,14 +45,13 @@ jobs:
           # Fetch & decrypt 26C5035r OS image via UniXNU's official Ipsw helper
           url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
           ctx = SimpleNamespace(
-              profile={
+              board={
                   "ipsw": {"url": url, "build": "26C5035r", "device": "Mac17,11"},
                   "root": {
                       "os_image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
                       "os_volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
                   },
               },
-              board={},
               args=SimpleNamespace(ipsw=None),
               out=Path("out").resolve(),
               work=Path("out/data-seed").resolve(),
