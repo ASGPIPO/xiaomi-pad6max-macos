@@ -53,6 +53,8 @@ jobs:
                   },
               },
               args=SimpleNamespace(ipsw=None),
+              option_text=lambda *a, **kw: None,
+              out_root=Path("out").resolve(),
               out=Path("out").resolve(),
               work=Path("out/data-seed").resolve(),
               logs=Path("out/data-seed/logs").resolve(),
