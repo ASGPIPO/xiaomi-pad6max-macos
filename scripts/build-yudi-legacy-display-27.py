@@ -288,25 +288,36 @@ def compile_cpp(src, dst, extra=()):
 
 
 KITS = ROOT / 'kits/sheng'
-# Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + stage breadcrumbs in LegacyDisplayProbe
+# Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
 probe_txt = (KITS / 'LegacyDisplayProbe.cpp').read_text()
 probe_txt = probe_txt.replace('const uint32_t dotsPerInch=294;', 'const uint32_t dotsPerInch=242;')
 probe_txt = probe_txt.replace(
     'displayTreeParent=IORegistryEntry::fromPath("/arm-io",gIODTPlane);',
-    'printf("YUDI_DISP: 1 before fromPath /arm-io\\n"); displayTreeParent=IORegistryEntry::fromPath("/arm-io",gIODTPlane); printf("YUDI_DISP: 2 displayTreeParent=%p\\n", displayTreeParent);'
+    'unsigned noDtAttach=0; PE_parse_boot_argn("yudi-no-dt-attach",&noDtAttach,sizeof(noDtAttach)); '
+    'IOLog("YUDI_DISP: 1 phase=4 noDtAttach=%u\\n", noDtAttach); '
+    'displayTreeParent=noDtAttach?nullptr:IORegistryEntry::fromPath("/arm-io",gIODTPlane); '
+    'IOLog("YUDI_DISP: 2 displayTreeParent=%p\\n", displayTreeParent);'
 )
 probe_txt = probe_txt.replace(
     'dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);',
-    'printf("YUDI_DISP: 3 before attachToParent\\n"); dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane); printf("YUDI_DISP: 4 dtAttached=%u\\n", dtAttached);'
+    'IOLog("YUDI_DISP: 3 before attachToParent\\n"); dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane); IOLog("YUDI_DISP: 4 dtAttached=%u\\n", dtAttached);'
+)
+probe_txt = probe_txt.replace(
+    'OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached;',
+    'if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached; IOLog("YUDI_DISP: 4b final dtAttached=%u\\n", dtAttached);'
 )
 probe_txt = probe_txt.replace(
     'SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display;',
-    'printf("YUDI_DISP: 5 before probe phase=%u dt=%u\\n", phase, dtAttached); SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display; printf("YUDI_DISP: 6 probe=%u\\n", native_legacy_probe_match);'
+    'IOLog("YUDI_DISP: 5 before probe phase=%u dt=%u\\n", phase, dtAttached); SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display; IOLog("YUDI_DISP: 6 probe=%u\\n", native_legacy_probe_match);'
 )
 probe_txt = probe_txt.replace(
     'if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}',
-    'if(attached){printf("YUDI_DISP: 7 before display->start\\n"); native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started; printf("YUDI_DISP: 8 after display->start=%u\\n", started);}'
+    'if(attached){IOLog("YUDI_DISP: 7 before display->start\\n"); native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started; IOLog("YUDI_DISP: 8 after display->start=%u\\n", started);}'
+)
+probe_txt = probe_txt.replace(
+    'if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);',
+    'if(dtAttached && displayTreeParent)nub->detachFromParent(displayTreeParent,gIODTPlane);'
 )
 probe_src.write_text(probe_txt)
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
