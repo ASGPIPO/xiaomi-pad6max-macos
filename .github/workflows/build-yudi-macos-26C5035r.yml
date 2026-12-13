@@ -123,7 +123,59 @@ jobs:
           cp UniXNU-sheng/scripts/software-aes-26C5035r.json yudi-device/scripts/
           cp UniXNU-sheng/scripts/net-ether-26C5035r.json yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
-          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py
+          cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
+          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch GpuPowerBoard.h for SM8475 (yudi, Adreno 730v3)
+          gpb = Path("yudi-device/package/GpuPowerBoard.h")
+          txt = gpb.read_text()
+          repls = [
+              ("#define GPB_GCC_GPU_PAGE 0x00171000ULL", "#define GPB_GCC_GPU_PAGE 0x00181000ULL"),
+              ("#define GPB_GCC_VOTE_PAGE 0x00152000ULL", "#define GPB_GCC_VOTE_PAGE 0x00162000ULL"),
+              ("gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)", "gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)"),
+              ("gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)", "gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)"),
+              ("gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5,", "gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3,"),
+              ("gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3,", "gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2,"),
+          ]
+          for old, new in repls:
+              assert old in txt, f"GpuPowerBoard.h missing: {old}"
+              txt = txt.replace(old, new, 1)
+          gpb.write_text(txt)
+
+          # Patch GpuPowerProbe.cpp for SM8475 (yudi, Adreno 730v3 0x07030002, 2 MiB GMEM)
+          gpp = Path("yudi-device/package/GpuPowerProbe.cpp")
+          ptxt = gpp.read_text()
+          prepls = [
+              ("constexpr uint64_t kCmdDbBase = 0x81c60000, kCmdDbBytes = 0x20000;",
+               "constexpr uint64_t kCmdDbBase = 0x80860000, kCmdDbBytes = 0x20000;"),
+              ("constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};",
+               "constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b290000, 0x03d00000, 0x03d9e000};"),
+              ("constexpr uint64_t kZapPhys = 0x9b09a000, kZapBytes = 0x2000;",
+               "constexpr uint64_t kZapPhys = 0x8b91a000, kZapBytes = 0x2000;"),
+              ("gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202);",
+               "gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020000);"),
+              ("gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 3 * 0x100000 - 1);",
+               "gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 2 * 0x100000 - 1);"),
+              ("NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43050a01u, 3u << 20,",
+               "NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x07030002u, 2u << 20,"),
+              ("step(info.chip_id == 0x43050a01u && info.gmem_bytes == (3u << 20) ? 0 : kIOReturnError);",
+               "step(info.chip_id == 0x07030002u && info.gmem_bytes == (2u << 20) ? 0 : kIOReturnError);"),
+              ("gColdConfig.chip_id = 0x43050a01;",
+               "gColdConfig.chip_id = 0x07030002;"),
+              ("gVoteInputs.chip_id = 0x43050a01;",
+               "gVoteInputs.chip_id = 0x07030002;"),
+              ("constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};",
+               "constexpr uint32_t kGpuMHz[9] = {0, 220, 317, 439, 515, 580, 645, 710, 765};"),
+          ]
+          for old, new in prepls:
+              assert old in ptxt, f"GpuPowerProbe.cpp missing: {old}"
+              ptxt = ptxt.replace(old, new, 1)
+          gpp.write_text(ptxt)
+          print("Patched GpuPowerBoard.h and GpuPowerProbe.cpp for SM8475 Adreno 730v3")
+          PY
 
           cat > yudi-device/package/BootDiagExport.c <<'C'
           #include <stdint.h>
@@ -180,13 +232,10 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_level_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_board_clock_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_gpu_pool_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_gpu_power_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_video_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_wifi_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_bluetooth_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_usb_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_ethernet_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
@@ -199,14 +248,7 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_pipes[54];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_fences_detail(void) { return 0; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_fences(void) { return 0; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void native_adreno_arm_display_watch(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void native_adreno_disarm_display_watch(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void native_adreno_register_display_wake(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t native_adreno_surface_fence(void) { return 0; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) int native_gpu_trace_enabled(void) { return 0; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void native_gpu_trace_record(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int sheng_thermal_boost_snapshot(void *out) { (void)out; return 0; }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\n",
                   encoding="utf-8",
               )
@@ -265,7 +307,7 @@ jobs:
           description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): Stage-2 XNU 12377.121.6 with UFS (0x1d84000) + VROOTB01 + RamBlock + AppleKeyStoreState"
 
           [components]
-          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "VerifiedRoot"]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "Adreno740", "AdrenoMetal", "VerifiedRoot"]
 
           [userdata]
           first_lba = 3413504
@@ -285,6 +327,9 @@ jobs:
             "component:ShengUfs",
             "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
             "component:RamBlock",
+            "component:Adreno740",
+            "build-yudi-adreno730-kits.py",
+            "build-adreno740-accelerator.py",
             "component:SoftwareAES",
             "component:AppleKeyStoreState",
             "build-yudi-legacy-display-27.py",
@@ -293,7 +338,7 @@ jobs:
           TOML
 
           cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
-          # Xiaomi Pad 6 Max 14 (yudi) Stage-2B XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+          # Xiaomi Pad 6 Max 14 (yudi) Stage-3 XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
           # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
           CONFIG_XNU_BUILD_ARCHIVES=y
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
@@ -313,7 +358,7 @@ jobs:
           CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
           CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
           CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
-          CONFIG_XNU_NATIVE_ADRENO=n
+          CONFIG_XNU_NATIVE_ADRENO=y
           CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
           CFG
 
@@ -341,6 +386,23 @@ jobs:
               stxt = stxt.replace("p.bank = banks - 1 - bankFromTop;", "p.bank = (banks > 28) ? (20 + bankFromTop) : (banks - 1 - bankFromTop);")
               smmu_h.write_text(stxt)
               print(f"Patched {smmu_h}")
+          # SM8475 (yudi) Adreno 730v3 a730_hwcg register values (from mainline Linux a7xx_catalog.c)
+          for hwinit in Path(".").rglob("NativeAdrenoA740HwInit.h"):
+              htxt = hwinit.read_text()
+              for old, new in [
+                  ("{0x000b4,0x22022222},", "{0x000b4,0x02022222},"),
+                  ("{0x000bc,0x003cf3cf},", "{0x000bc,0x0000f3cf},"),
+                  ("{0x000c8,0x22222222},", "{0x000c8,0x22220222},"),
+                  ("{0x00110,0x00000444},", "{0x00110,0x00000004},"),
+                  ("{0x0010f,0x00000222},", "{0x0010f,0x00000002},"),
+                  ("{0x00111,0x00222222},", "{0x00111,0x00002222},"),
+                  ("{0x00109,0x00000000},", "{0x00109,0x00004000},"),
+                  ("{0x00112,0x00000000},", "{0x00112,0x00002222},"),
+                  ("{0x00260,0x00000222},", "{0x00260,0x00000223},"),
+              ]:
+                  htxt = htxt.replace(old, new)
+              hwinit.write_text(htxt)
+              print(f"Patched {hwinit} for a730_hwcg")
           PY
 
       - name: Compile XNU 12377.121.6 kernel (and prelink if enabled)

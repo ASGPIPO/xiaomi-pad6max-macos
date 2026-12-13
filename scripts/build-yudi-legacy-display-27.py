@@ -509,6 +509,15 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      ETH_OUT / 'ShengEthernet.o', eth_late])
 print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} ({len(eth_slots)}), {interface_vt} ({len(interface_slots)})')
 
+# 3c. SM8475 (yudi) Adreno 730 GPU power/GMU/Metal probe + GPU memory pool
+GPU_OUT = OUT / 'yudi-gpu'
+GPU_OUT.mkdir(parents=True, exist_ok=True)
+compile_cpp(KITS / 'GpuMemoryPool.cpp', GPU_OUT / 'GpuMemoryPool.o', ())
+gpu_inc = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform')
+                for x in ('-I', str(ROOT / d)))
+compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', gpu_inc)
+print('GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o (SM8475 Adreno 730v3)')
+
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -517,7 +526,8 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
-     eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o'])
+     eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
+     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

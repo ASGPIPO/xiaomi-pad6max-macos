@@ -1,0 +1,40 @@
+{
+  "device": "yudi",
+  "soc": "SM8475",
+  "gpu_model": "Adreno730v3",
+  "chip_id": "0x07030002",
+  "gmem_bytes": 2097152,
+  "ubwc_mode": 4,
+  "firmware": {
+    "sqe": "qcom/a730_sqe.fw",
+    "gmu": "qcom/gmu_gen70000.bin",
+    "zap": "a730_zap.mdt"
+  },
+  "mmio": {
+    "gcc_gpu_page": "0x00181000",
+    "gcc_vote_page": "0x00162000",
+    "gpucc": { "base": "0x03d90000", "size": "0xa000" },
+    "gpu_smmu": { "base": "0x03da0000", "size": "0x40000", "gpu_sids": [0, 1], "gmu_sid": 5 },
+    "gpu": { "base": "0x03d00000", "size": "0x40000", "irq_spi": 300 },
+    "gmu": { "base": "0x03d68000", "size": "0x37000", "delta": "0x68000", "irq_hfi_spi": 304, "irq_gmu_spi": 305 },
+    "gmu_pdc": { "base": "0x0b290000", "size": "0x10000" },
+    "rscc": { "base": "0x03d50000", "size": "0x10000" },
+    "cx_misc": { "base": "0x03d9e000", "size": "0x1000" },
+    "aop_cmd_db": { "base": "0x80860000", "size": "0x20000" },
+    "gpu_microcode_mem": { "base": "0x8b91a000", "size": "0x2000" }
+  },
+  "gpucc_offsets": {
+    "cx_gdscr": "0x9108",
+    "cx_gds_hw_ctrl": "0x953c",
+    "gx_gdscr": "0x905c",
+    "ahb_clk": "0x911c",
+    "cx_gmu_clk": "0x913c",
+    "smmu_vote_clk": "0x7000",
+    "hub_aon_clk": "0x93e8",
+    "pll_type": "lucid_ole"
+  },
+  "sm8475_pll_config": {
+    "pll0": { "l": "0x1d", "alpha": "0xb000", "config_ctl": "0x20485699", "config_ctl_hi": "0x00182261", "config_ctl_hi1": "0x82aa299c" },
+    "pll1": { "l": "0x34", "alpha": "0x1555", "config_ctl": "0x20485699", "config_ctl_hi": "0x00182261", "config_ctl_hi1": "0x82aa299c" }
+  }
+}
