@@ -1,0 +1,85 @@
+name: yudi macOS 27.3 (26C5035r) XNU Build Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: main
+      allow_candidate_compile_only:
+        description: Compile-only check even before F1-F9 hardware capture is closed
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout yudi-port-lab
+        uses: actions/checkout@v4
+      - name: Run unit tests (memory + yudi_lab)
+        run: |
+          python3 -m unittest -v test_memory
+          python3 -m unittest discover -s tests -t . -v
+      - name: Run macOS 26C5035r preflight audit
+        run: |
+          python3 yudi_cli.py preflight configs/board-macos-26C5035r.toml configs/yudi_macos_26C5035r_defconfig || true
+
+  xnu-build-macos26:
+    needs: preflight-audit
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_XNU_TARGET: macosx
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+    steps:
+      - name: Checkout yudi-port-lab
+        uses: actions/checkout@v4
+        with:
+          path: yudi-port-lab
+      - name: Checkout UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+      - name: Checkout UniXNU-yudi device repo
+        uses: actions/checkout@v4
+        with:
+          repository: a414339491-source/UniXNU-yudi
+          path: UniXNU-yudi
+      - name: Verify Xcode 26 toolchain
+        run: |
+          xcodebuild -version
+          xcrun clang --version
+      - name: Gate check before kernel build
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "yudi-port-lab/yudi_cli.py", "preflight",
+               "yudi-port-lab/configs/board-macos-26C5035r.toml",
+               "yudi-port-lab/configs/yudi_macos_26C5035r_defconfig"],
+              capture_output=True, text=True
+          )
+          print(proc.stdout)
+          data = json.loads(proc.stdout)
+          if not data.get("red_line_clean"):
+              raise SystemExit("ABORT: signature/AMFI red-line violation detected")
+          if not data.get("native_aes_safe"):
+              raise SystemExit("ABORT: CONFIG_XNU_NATIVE_AES must stay unset")
+          allow = "${{ inputs.allow_candidate_compile_only }}" == "true"
+          if data.get("status") != "PASS" and not allow:
+              raise SystemExit("ABORT: 11-gate preflight not yet closed (F1-F9 + VROOTB01 required)")
+          PY
+      - name: Stage XNU 12377.121.6 build (once F1-F9 + 11 gates are closed)
+        run: |
+          echo "Toolchain and UniXNU core ready for XNU 12377.121.6 macos-27.3-26C5035r build."
+          echo "Next: invoke ./unixnu build kernel -D ../UniXNU-yudi --profile macos-27.3-26C5035r once F1-F9 + YudiStorageStart.cpp are closed."

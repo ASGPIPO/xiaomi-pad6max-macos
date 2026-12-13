@@ -1,0 +1,92 @@
+# ============================================================================
+# yudi macOS 27.3 (26C5035r) Board Candidate Configuration
+#
+# STATUS: CANDIDATE / DO NOT BOOT (pending real-device F1-F9 probe capture)
+# POLICY MODE: owner-signed-root-policies (non-Apple-ARV per-block verification)
+# SECURITY RED LINE: Kernel code-signature enforcement & AMFI stay ENABLED
+#   (cs_enforcement_disable / amfi_get_out_of_my_way / cs_library_val_enable=0
+#    are strictly prohibited and absent).
+# ============================================================================
+
+schema_version = 2
+
+[board]
+name = "yudi"
+soc = "SM8475"
+soc_source = "sm8475"
+os_profile = "macos-27.3-26C5035r"
+description = "Xiaomi Pad 6 Max 14 (yudi): macOS 27.3 (26C5035r) owner-signed-root-policies candidate. BL unlocked; F7 (GOP 2880x1800 @ 0xB8000000) & F8 (EL=1, MIDR=0x410fd462, CNTFRQ=19.2MHz) verified on real hardware; awaiting F1-F5 runtime FDT capture to close E6."
+
+[policy]
+# Explicitly selected by project owner after BL unlock:
+# macOS 26C5035r profile is Sealed: No without Apple system-volume-auth-blob.
+# Uses upstream UniXNU owner-signed root policies (VROOTB01, per-block hash
+# verification) rather than Apple native ARV, without relaxing kernel CS/AMFI.
+root_verification_mode = "owner-signed-root-policies"
+apple_native_arv = false
+require_code_signature_enforcement = true
+
+[components]
+# NOTE: soc.toml sets include = [], which overrides arch defaults.
+# Do NOT leave empty in final integration; pending per-component macOS 12377 ABI
+# verification before enabling full link closure.
+include = []
+
+[device_tree]
+# Must point to device DTS once F1-F5 real-device memory/reserved-memory are verified.
+source = "PENDING_REAL_DEVICE_F1_F5"
+include_dirs = ["soc:dts"]
+
+[kernel]
+defconfig = "yudi_macos_26C5035r_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8475.config",
+  "os:configs/macos.config"
+]
+archives = [
+  "scripts/build-yudi-source-storage.py"
+]
+# Runtime bootargs: NO signature/AMFI relaxation flags allowed.
+kernel_args = [
+  "keepsyms=1",
+  "debug=0x14e",
+  "serial=3",
+  "cpus=1",
+  "-no_slto_panic",
+  "kt_fixed_zones=120",
+  "native-ufs-root=1",
+  "data-persist=0"
+]
+
+[payload]
+# yudi DTS exposed DRAM bank: 0x840000000 + 0xC0000000 (3 GiB).
+# Must be re-verified against F1 real-device /memory regs before integration.
+dram_size = "0xC0000000"
+root_policies = "{tree}/build/yudi-source-storage/root-policies.bin"
+
+[payload.adt]
+# Candidate ApChipID for Mac17,11 (T6050 = 0x6050 = 24656).
+chip_id = "6050"
+# Always injected out-of-band via UNIXNU_UNIQUE_CHIP_ID; never committed to git.
+unique_chip_id = "required"
+owned_memory_size = "0xC0000000"
+loader_inputs = true
+packed_data_ramdisk = true
+
+[userdata]
+# Measured on real BL-unlocked yudi via `fastboot getvar all` (2026-12-12) +
+# LUN0 GPT V14.0.3.0.TMHCNXM start_sector=3413504 (0x341600):
+#   partition-size:userdata = 0x379DDFB000 (238,871,883,776 B = 58,318,331 x 4096 B sectors)
+#   socid = 531 (0x213), anti = 1, current-slot = a, unlocked = yes
+size_bytes = 238871883776
+sector_count = 58318331
+first_lba = "0x341600"
+last_lba = "0x3adf3fa"
+sector_size = 4096
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "yudi_macos_26C5035r_defconfig"

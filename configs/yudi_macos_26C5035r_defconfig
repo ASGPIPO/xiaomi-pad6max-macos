@@ -1,0 +1,24 @@
+# yudi macOS 27.3 (26C5035r) Candidate Defconfig
+# STATUS: CANDIDATE / DO NOT BOOT
+# NOTE: Applied after arch (arm64e common.config), soc (sm8475.config),
+#       and os (macos.config) fragments in strict last-writer-wins order.
+#       CONFIG_XNU_NATIVE_AES MUST remain unset.
+
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
+
+# Hard gates requiring real-device F1-F9 + owner-signed VROOTB01 + UFS provider closure:
+# CONFIG_XNU_DT_PANIC_REGION= (blocked on E4/F2 ownership; do NOT reuse Android ramoops without ruling)
+# CONFIG_XNU_SOURCE_STORAGE_TABLES=
+# CONFIG_XNU_SOURCE_STORAGE=
+# CONFIG_XNU_OWNER_ROOT_AUDIT=
+# CONFIG_XNU_OWNER_ROOT_TRUST=
+# CONFIG_XNU_NATIVE_RAM_BLOCK=
+# CONFIG_XNU_OWNER_CACHE_MOUNT=
+# CONFIG_XNU_OWNER_CACHE_STARTUP=
+# CONFIG_XNU_OWNER_BOOT_MANIFEST=
+# CONFIG_XNU_OWNER_UNION_SYSTEMOS=
+# CONFIG_XNU_EXTRA_LD_ARCHIVES=
