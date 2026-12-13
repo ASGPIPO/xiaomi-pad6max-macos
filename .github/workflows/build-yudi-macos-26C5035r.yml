@@ -131,7 +131,7 @@ jobs:
           description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 (26C5035r) kernel build"
 
           [components]
-          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "RamBlock"]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink"]
 
           [userdata]
           first_lba = 3413504
@@ -147,8 +147,7 @@ jobs:
             "build-corecrypto-14.py --namespace",
             "component:ArmDTPlatform",
             "component:ArmCpu",
-            "build-libpthread-kernel.py",
-            "component:RamBlock"
+            "build-libpthread-kernel.py"
           ]
           TOML
 
@@ -159,7 +158,7 @@ jobs:
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
           CONFIG_XNU_ARMVIRT_PLATFORM=n
           CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
-          CONFIG_XNU_NATIVE_RAM_BLOCK=y
+          CONFIG_XNU_NATIVE_RAM_BLOCK=n
           CONFIG_XNU_OWNER_DATA_MOUNT=y
           CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
           CFG
