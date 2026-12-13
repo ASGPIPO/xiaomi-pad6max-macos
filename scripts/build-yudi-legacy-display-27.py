@@ -415,4 +415,29 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o'])
 
+sources = [
+    ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
+    ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
+    KITS / 'LegacyDisplayProbe.cpp',
+    KITS / 'KeyStoreProbe.cpp',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
+    KITS / 'SoftwareAesProbe.cpp',
+    ROOT / 'scripts' / ABI_PATH.name,
+    ROOT / 'scripts' / f'software-aes-{BUILD}.json',
+]
+(OUT / 'build-report.json').write_text(json.dumps(dict(
+    source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources if p.is_file()},
+    generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+    kernelcache_sha256=abi['kernelcache_sha256'],
+    compiled_object_sha256=sha(obj),
+    archive_sha256=sha(archive),
+    bindings={n: hex(v) for n, v in bindings.items()},
+    virtual_entries=len(slots),
+    owned_entries=owned,
+    inherited_native_entries=native,
+    original_bindings='fixed-collection-addresses',
+    original_instructions_modified=False,
+), indent=2) + '\n')
+
 print(f'Built yudi LegacyDisplay+KeyStore+SoftwareAES archive: {archive} ({len(owned)} owned, {len(native)} native, {len(bindings)} bindings)')
