@@ -109,7 +109,7 @@ jobs:
 
       - name: Stage yudi macOS 27.3 (26C5035r) device definition
         run: |
-          mkdir -p yudi-device/configs
+          mkdir -p yudi-device/configs yudi-device/scripts
           cat > yudi-device/feeds.toml <<'TOML'
           # xnu-12377 patch base (all SM8550 hooks stay compiled out on yudi via XNU_SHENG_PMGR=0);
           # OS profile macos-27.3-26C5035r supplies xnu-12377.121.6 and macOS 26.5 OSS headers.
@@ -119,6 +119,62 @@ jobs:
           git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
           commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
           TOML
+
+          cat > yudi-device/scripts/build-yudi-board-runtime.py <<'PY'
+          #!/usr/bin/env python3
+          """Build libYudiBoardRuntime.a providing yudi board link symbols for XNU 12377.121.6."""
+          import argparse, os, subprocess, sys
+          from pathlib import Path
+
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--tree", default=".")
+              args, _ = ap.parse_known_args()
+              tree = Path(args.tree).resolve()
+              out_dir = tree / "build" / "yudi-board-runtime"
+              out_dir.mkdir(parents=True, exist_ok=True)
+              src = out_dir / "YudiBoardRuntime.c"
+              obj = out_dir / "YudiBoardRuntime.o"
+              archive = out_dir / "libYudiBoardRuntime.a"
+              src.write_text(
+                  "#include <stdint.h>\n"
+                  "void (*arm64_platform_sleep_hook)(int boot_cpu) = 0;\n"
+                  "void native_exit_trace(int pid, const char *name, int status) {\n"
+                  "    (void)pid; (void)name; (void)status;\n"
+                  "}\n"
+                  "volatile int native_owner_root_accepted = 0;\n"
+                  "volatile int32_t native_owner_root_mount_device = -1;\n",
+                  encoding="utf-8",
+              )
+              clang = subprocess.check_output(
+                  ["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True
+              ).strip()
+              ar = subprocess.check_output(
+                  ["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True
+              ).strip()
+              sdk = subprocess.check_output(
+                  ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True
+              ).strip()
+              subprocess.check_call([
+                  clang,
+                  "-arch", "arm64e",
+                  "-isysroot", sdk,
+                  "-ffreestanding",
+                  "-fno-stack-protector",
+                  "-Os",
+                  "-c", str(src),
+                  "-o", str(obj),
+              ])
+              if archive.exists():
+                  archive.unlink()
+              subprocess.check_call([ar, "rcs", str(archive), str(obj)])
+              print(f"Built {archive} ({archive.stat().st_size} bytes)")
+              return 0
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          chmod +x yudi-device/scripts/build-yudi-board-runtime.py
 
           cat > yudi-device/board.toml <<'TOML'
           schema_version = 2
@@ -147,7 +203,8 @@ jobs:
             "build-corecrypto-14.py --namespace",
             "component:ArmDTPlatform",
             "component:ArmCpu",
-            "build-libpthread-kernel.py"
+            "build-libpthread-kernel.py",
+            "build-yudi-board-runtime.py"
           ]
           TOML
 
@@ -156,7 +213,9 @@ jobs:
           # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
           CONFIG_XNU_BUILD_ARCHIVES=y
           CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+          CONFIG_XNU_DT_PANIC_REGION=y
           CONFIG_XNU_ARMVIRT_PLATFORM=n
+          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/yudi-board-runtime/libYudiBoardRuntime.a"
           CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
           CONFIG_XNU_NATIVE_RAM_BLOCK=n
           CONFIG_XNU_OWNER_DATA_MOUNT=n
