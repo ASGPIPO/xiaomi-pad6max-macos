@@ -261,6 +261,23 @@ jobs:
         run: |
           ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
           ./unixnu fetch --os macos-27
+          python3 - <<'PY'
+          from pathlib import Path
+          ufs_dir = Path("drivers/ShengUfs")
+          # SM8475 (yudi) UFS SMMU stream ID is 0xe0 (yudi-capep-0x213.dtb: iommus = <&apps_smmu 0xe0 0x0>)
+          native_ufs = ufs_dir / "NativeUfs.cpp"
+          txt = native_ufs.read_text()
+          txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
+          txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")
+          native_ufs.write_text(txt)
+          # SM8475 (yudi) apps-smmu@15000000: qcom,num-smr-override=0x78 (120), avoid TZ-protected top bank 56 (0x10e0)
+          smmu_h = ufs_dir / "SmmuTakeover.h"
+          stxt = smmu_h.read_text()
+          stxt = stxt.replace("if (count > 128) count = 128;", "if (count > 120) count = 120;")
+          stxt = stxt.replace("p.bank = banks - 1 - bankFromTop;", "p.bank = (banks > 28) ? (20 + bankFromTop) : (banks - 1 - bankFromTop);")
+          smmu_h.write_text(stxt)
+          print("Patched ShengUfs for SM8475 yudi: stream=0xe0, max_smr=120, bank=20+")
+          PY
 
       - name: Compile XNU 12377.121.6 kernel (and prelink if enabled)
         id: build-kernel
