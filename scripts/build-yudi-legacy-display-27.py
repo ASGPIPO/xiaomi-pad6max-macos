@@ -288,9 +288,27 @@ def compile_cpp(src, dst, extra=()):
 
 
 KITS = ROOT / 'kits/sheng'
-# Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) in LegacyDisplayProbe
+# Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + stage breadcrumbs in LegacyDisplayProbe
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
-probe_src.write_text((KITS / 'LegacyDisplayProbe.cpp').read_text().replace('const uint32_t dotsPerInch=294;', 'const uint32_t dotsPerInch=242;'))
+probe_txt = (KITS / 'LegacyDisplayProbe.cpp').read_text()
+probe_txt = probe_txt.replace('const uint32_t dotsPerInch=294;', 'const uint32_t dotsPerInch=242;')
+probe_txt = probe_txt.replace(
+    'displayTreeParent=IORegistryEntry::fromPath("/arm-io",gIODTPlane);',
+    'printf("YUDI_DISP: 1 before fromPath /arm-io\\n"); displayTreeParent=IORegistryEntry::fromPath("/arm-io",gIODTPlane); printf("YUDI_DISP: 2 displayTreeParent=%p\\n", displayTreeParent);'
+)
+probe_txt = probe_txt.replace(
+    'dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);',
+    'printf("YUDI_DISP: 3 before attachToParent\\n"); dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane); printf("YUDI_DISP: 4 dtAttached=%u\\n", dtAttached);'
+)
+probe_txt = probe_txt.replace(
+    'SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display;',
+    'printf("YUDI_DISP: 5 before probe phase=%u dt=%u\\n", phase, dtAttached); SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display; printf("YUDI_DISP: 6 probe=%u\\n", native_legacy_probe_match);'
+)
+probe_txt = probe_txt.replace(
+    'if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}',
+    'if(attached){printf("YUDI_DISP: 7 before display->start\\n"); native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started; printf("YUDI_DISP: 8 after display->start=%u\\n", started);}'
+)
+probe_src.write_text(probe_txt)
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
