@@ -111,13 +111,13 @@ jobs:
         run: |
           mkdir -p yudi-device/configs
           cat > yudi-device/feeds.toml <<'TOML'
-          # SM8475 public SoC seed; OS profile macos-27.3-26C5035r supplies xnu-12377.121.6 and macOS 26.5 OSS headers.
+          # xnu-12377 patch base (all SM8550 hooks stay compiled out on yudi via XNU_SHENG_PMGR=0);
+          # OS profile macos-27.3-26C5035r supplies xnu-12377.121.6 and macOS 26.5 OSS headers.
           [[source]]
-          name = "sm8475"
+          name = "sm8550"
           kind = "soc"
-          git = "https://github.com/Document97/UniXNU-soc-seed.git"
-          path = "migration/format2/soc-seed"
-          commit = "e0030d06d78da5b3a92be23a97081535627d1286"
+          git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+          commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
           TOML
 
           cat > yudi-device/board.toml <<'TOML'
@@ -126,7 +126,7 @@ jobs:
           [board]
           name = "yudi"
           soc = "SM8475"
-          soc_source = "sm8475"
+          soc_source = "sm8550"
           os_profile = "macos-27.3-26C5035r"
           description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 (26C5035r) kernel build"
 
@@ -141,7 +141,7 @@ jobs:
           [kernel]
           defconfig = "yudi_macos27_defconfig"
           config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
-          patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series"]
+          patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series"]
           archives = [
             "build-corecrypto-14.py",
             "build-corecrypto-14.py --namespace",
