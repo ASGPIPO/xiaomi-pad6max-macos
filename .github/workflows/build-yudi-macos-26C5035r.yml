@@ -208,10 +208,30 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void native_gpu_trace_record(void) {}\n",
                   encoding="utf-8",
               )
-              clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+              import json
+              rc_path = Path(args.tree).resolve() / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+              if rc_path.is_file():
+                  rc = json.loads(rc_path.read_text().strip().rstrip(","))
+                  cmd, cargs, idx = [], rc["arguments"], 0
+                  while idx < len(cargs):
+                      val = cargs[idx]
+                      if val == rc["file"]:
+                          cmd.append(str(src))
+                      elif val in ("-o", "-MF", "-MT", "-MJ"):
+                          if val == "-o":
+                              cmd += ["-o", str(obj)]
+                          idx += 1
+                      elif val == "-Xclang" and idx + 1 < len(cargs) and cargs[idx + 1].startswith("-W"):
+                          idx += 1
+                      elif not val.startswith("-W"):
+                          cmd.append(val)
+                      idx += 1
+                  subprocess.check_call(cmd, cwd=rc["directory"])
+              else:
+                  clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+                  sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+                  subprocess.check_call([clang, "-target", "arm64e-apple-ios27.0", "-mkernel", "-mbranch-protection=bti", "-isysroot", sdk, "-ffreestanding", "-fno-stack-protector", "-Os", "-c", str(src), "-o", str(obj)])
               ar = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True).strip()
-              sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
-              subprocess.check_call([clang, "-arch", "arm64e", "-isysroot", sdk, "-ffreestanding", "-fno-stack-protector", "-Os", "-c", str(src), "-o", str(obj)])
               arc.unlink(missing_ok=True)
               subprocess.check_call([ar, "rcs", str(arc), str(obj)])
               print(f"Built {arc}")
