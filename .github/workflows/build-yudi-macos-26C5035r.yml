@@ -139,64 +139,68 @@ jobs:
                "#define GPB_CC_CXO_AON_CLK 0x9004\n#define GPB_CC_XO_RCGR 0x9010\n#define GPB_CC_HUB_AON_CLK 0x93e8\n#define GPB_CC_CAPE_PROBE_REG 0x9534"),
               ("io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | sel << 8 | div)",
                "io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | (1u << 20) | sel << 8 | div)"),
-              ("""    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {
-        uint32_t m0 = 0, op0 = 0;
-        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;
-        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)) goto io;
-        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)) goto io;
-        o->step = 3;
-        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||
-            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_RESET_N) ||
-            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, GPB_PLL_RUN)) goto io;
-        e = 1;
-        for (unsigned i = 0; i < 1500; ++i) {
-            ++o->lock_polls;
-            if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v)) goto io;
-            if (v & GPB_PLL_LOCK_DET) {e = 0; break;}
-            if (io->delay_us) io->delay_us(io->cookie, 1);
-        }
-        if (e) {o->failed = 1; goto out;}
-        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &v) ||
-            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, v | GPB_PLL_OUT_MASK) ||
-            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||
-            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_OUTCTRL)) goto io;
-    }
-    o->step = 4;
-    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5, &o->hub_cfg, &o->hub_polls);
-    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
-    o->step = 5;
-    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3, &o->gmu_cfg, &o->gmu_polls);
-    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
-    o->step = 6;
-    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||
-        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||
-        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||
-        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;""",
-               """    /* SM8475 (Cape): enable GCC SNOC DVM GFX clock, configure PLL0/PLL1 in STANDBY with RESET_N asserted
-     * (GMU firmware owns enabling/rate changes after HFI START), write Cape probe 0x9534=0, and set HW_CLK_CTRL RCGs. */
-    if (gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX)) goto io;
-    if (io->delay_us) io->delay_us(io->cookie, 10);
-    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {
-        uint32_t m0 = 0, op0 = 0;
-        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;
-        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)) goto io;
-        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)) goto io;
-    }
-    o->step = 3;
-    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CAPE_PROBE_REG, 0)) goto io;
-    o->step = 4;
-    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3, &o->hub_cfg, &o->hub_polls);
-    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
-    o->step = 5;
-    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2, &o->gmu_cfg, &o->gmu_polls);
-    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
-    { uint32_t xo_cfg = 0; unsigned xo_polls = 0; e = gpb_rcg_set(io, r, GPB_CC_XO_RCGR, 0, 1, &xo_cfg, &xo_polls); if (e) {o->failed = e < 0 ? 2 : 1; goto out;} }
-    o->step = 6;
-    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||
-        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_AON_CLK) ||
-        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||
-        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||
-        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;"""),
+              ("\n".join([
+                  "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+                  "        uint32_t m0 = 0, op0 = 0;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+                  "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)) goto io;",
+                  "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)) goto io;",
+                  "        o->step = 3;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_RESET_N) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, GPB_PLL_RUN)) goto io;",
+                  "        e = 1;",
+                  "        for (unsigned i = 0; i < 1500; ++i) {",
+                  "            ++o->lock_polls;",
+                  "            if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v)) goto io;",
+                  "            if (v & GPB_PLL_LOCK_DET) {e = 0; break;}",
+                  "            if (io->delay_us) io->delay_us(io->cookie, 1);",
+                  "        }",
+                  "        if (e) {o->failed = 1; goto out;}",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, v | GPB_PLL_OUT_MASK) ||",
+                  "            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_OUTCTRL)) goto io;",
+                  "    }",
+                  "    o->step = 4;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5, &o->hub_cfg, &o->hub_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 5;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3, &o->gmu_cfg, &o->gmu_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 6;",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+              ]),
+               "\n".join([
+                  "    /* SM8475 (Cape): enable GCC SNOC DVM GFX clock, configure PLL0/PLL1 in STANDBY with RESET_N asserted,",
+                  "     * write Cape probe 0x9534=0, set HW_CLK_CTRL RCGs (GMU/HUB/XO), and enable hub_aon_clk (0x93e8). */",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX)) goto io;",
+                  "    if (io->delay_us) io->delay_us(io->cookie, 10);",
+                  "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+                  "        uint32_t m0 = 0, op0 = 0;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+                  "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)) goto io;",
+                  "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)) goto io;",
+                  "    }",
+                  "    o->step = 3;",
+                  "    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CAPE_PROBE_REG, 0)) goto io;",
+                  "    o->step = 4;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3, &o->hub_cfg, &o->hub_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 5;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2, &o->gmu_cfg, &o->gmu_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    { uint32_t xo_cfg = 0; unsigned xo_polls = 0; e = gpb_rcg_set(io, r, GPB_CC_XO_RCGR, 0, 1, &xo_cfg, &xo_polls); if (e) {o->failed = e < 0 ? 2 : 1; goto out;} }",
+                  "    o->step = 6;",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_AON_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+              ])),
           ]
           for old, new in repls:
               assert old in txt, f"GpuPowerBoard.h missing: {old}"
