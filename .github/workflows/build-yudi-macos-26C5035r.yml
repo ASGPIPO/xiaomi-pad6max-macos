@@ -129,16 +129,74 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # Patch GpuPowerBoard.h for SM8475 (yudi, Adreno 730v3)
+          # Patch GpuPowerBoard.h for SM8475 (yudi, Adreno 730v3) — matched to hardware-verified SM8475 PongAdrenoClocks.c
           gpb = Path("yudi-device/package/GpuPowerBoard.h")
           txt = gpb.read_text()
           repls = [
               ("#define GPB_GCC_GPU_PAGE 0x00171000ULL", "#define GPB_GCC_GPU_PAGE 0x00181000ULL"),
               ("#define GPB_GCC_VOTE_PAGE 0x00152000ULL", "#define GPB_GCC_VOTE_PAGE 0x00162000ULL"),
-              ("gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)", "gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)"),
-              ("gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)", "gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)"),
-              ("gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5,", "gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3,"),
-              ("gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3,", "gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2,"),
+              ("#define GPB_CC_CXO_AON_CLK 0x9004",
+               "#define GPB_CC_CXO_AON_CLK 0x9004\n#define GPB_CC_XO_RCGR 0x9010\n#define GPB_CC_HUB_AON_CLK 0x93e8\n#define GPB_CC_CAPE_PROBE_REG 0x9534"),
+              ("io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | sel << 8 | div)",
+               "io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | (1u << 20) | sel << 8 | div)"),
+              ("""    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {
+        uint32_t m0 = 0, op0 = 0;
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;
+        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)) goto io;
+        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)) goto io;
+        o->step = 3;
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||
+            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_RESET_N) ||
+            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, GPB_PLL_RUN)) goto io;
+        e = 1;
+        for (unsigned i = 0; i < 1500; ++i) {
+            ++o->lock_polls;
+            if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v)) goto io;
+            if (v & GPB_PLL_LOCK_DET) {e = 0; break;}
+            if (io->delay_us) io->delay_us(io->cookie, 1);
+        }
+        if (e) {o->failed = 1; goto out;}
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &v) ||
+            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, v | GPB_PLL_OUT_MASK) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||
+            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_OUTCTRL)) goto io;
+    }
+    o->step = 4;
+    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5, &o->hub_cfg, &o->hub_polls);
+    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
+    o->step = 5;
+    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3, &o->gmu_cfg, &o->gmu_polls);
+    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
+    o->step = 6;
+    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||
+        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;""",
+               """    /* SM8475 (Cape): enable GCC SNOC DVM GFX clock, configure PLL0/PLL1 in STANDBY with RESET_N asserted
+     * (GMU firmware owns enabling/rate changes after HFI START), write Cape probe 0x9534=0, and set HW_CLK_CTRL RCGs. */
+    if (gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX)) goto io;
+    if (io->delay_us) io->delay_us(io->cookie, 10);
+    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {
+        uint32_t m0 = 0, op0 = 0;
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;
+        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)) goto io;
+        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)) goto io;
+    }
+    o->step = 3;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CAPE_PROBE_REG, 0)) goto io;
+    o->step = 4;
+    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3, &o->hub_cfg, &o->hub_polls);
+    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
+    o->step = 5;
+    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2, &o->gmu_cfg, &o->gmu_polls);
+    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}
+    { uint32_t xo_cfg = 0; unsigned xo_polls = 0; e = gpb_rcg_set(io, r, GPB_CC_XO_RCGR, 0, 1, &xo_cfg, &xo_polls); if (e) {o->failed = e < 0 ? 2 : 1; goto out;} }
+    o->step = 6;
+    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_AON_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||
+        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;"""),
           ]
           for old, new in repls:
               assert old in txt, f"GpuPowerBoard.h missing: {old}"
@@ -149,6 +207,16 @@ jobs:
           gpp = Path("yudi-device/package/GpuPowerProbe.cpp")
           ptxt = gpp.read_text()
           prepls = [
+              ("    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX;",
+               "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX || off == GPB_GCC_GPU_SNOC_DVM_GFX;"),
+              ("           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK;",
+               "           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK || off == GPB_CC_XO_RCGR || off == GPB_CC_XO_RCGR + 4 || off == GPB_CC_HUB_AON_CLK || off == GPB_CC_CAPE_PROBE_REG;"),
+              ("    base[(bank0 + 0x4) / 4] = 0x301;",
+               "    base[(bank0 + 0x4) / 4] = 0x32b;"),
+              ("    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);",
+               "    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);\n    for (uint32_t qi = 0; qi < 4; ++qi) gpuWr(0x3c03u + qi, 0x00071620u);"),
+              ("    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);",
+               "    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);\n    gpuWr(0x00841u, 1u); gpuWr(0x00adau, 1u); gpuWr(0x00b30u, 1u);"),
               ("constexpr uint64_t kCmdDbBase = 0x81c60000, kCmdDbBytes = 0x20000;",
                "constexpr uint64_t kCmdDbBase = 0x80860000, kCmdDbBytes = 0x20000;"),
               ("constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};",
@@ -409,6 +477,58 @@ jobs:
                   htxt = htxt.replace(old, new)
               hwinit.write_text(htxt)
               print(f"Patched {hwinit} for a730_hwcg")
+
+          # SM8475 (yudi) GMU cold-start fix (PongAdrenoGmu.c): release CX GBIF_HALT (0x3c45=0) before CM3 reset release,
+          # do NOT write GX GBIF_QSB_SIDE0..3 (0x3c03..0x3c06) while GX is off, extend poll to 100ms, and log every phase.
+          gmu_files = list(Path(".").rglob("ShengGmu.c"))
+          assert gmu_files, "ShengGmu.c not found"
+          for gmu_c in gmu_files:
+              gtxt = gmu_c.read_text()
+              grepls = [
+                  ('#include "ShengGmuSource.h"',
+                   '#include "ShengGmuSource.h"\nextern void IOLog(const char *format, ...);'),
+                  ('if(now-start>=10000)return ShengGmuTimeout;',
+                   'if(now-start>=100000)return ShengGmuTimeout;'),
+                  ('    r->phase=1;uint32_t value;',
+                   '    IOLog("[YUDI-GMU] p1 check\\n");\n    r->phase=1;uint32_t value;'),
+                  ('    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {',
+                   '    IOLog("[YUDI-GMU] p2 rsc/pdc\\n");\n    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {\n        if(i==17)IOLog("[YUDI-GMU] p2 pdc\\n");'),
+                  ('    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||',
+                   '    IOLog("[YUDI-GMU] p2 fal/tcm\\n");\n    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||'),
+                  ('    r->phase=3;',
+                   '    IOLog("[YUDI-GMU] p3 fw load\\n");\n    r->phase=3;'),
+                  ('    r->phase=4;',
+                   '    IOLog("[YUDI-GMU] p4 cfg\\n");\n    r->phase=4;'),
+                  ('    for(unsigned i=0;i<4;++i)if(write32(d,ShengGmuGpu,(REG_GBIF_QSB_SIDE0+i)*4,0x71620,r)) {status=ShengGmuIoError;goto failed;}',
+                   '    IOLog("[YUDI-GMU] p4 gbif_halt=0\\n");\n    if(write32(d,ShengGmuGpu,0x3c45u*4,0,r) || d->io.barrier(d->io.cookie) || read32(d,ShengGmuGpu,0x3c45u*4,&value,r) || value) {status=ShengGmuIoError;goto failed;}'),
+                  ('    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}',
+                   '    IOLog("[YUDI-GMU] p5 reset=0\\n");\n    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}'),
+                  ('    r->firmware_ready_observed=1;',
+                   '    IOLog("[YUDI-GMU] p5 fwok=0x%x\\n", r->firmware_init_result);\n    r->firmware_ready_observed=1;'),
+                  ('    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;',
+                   '    IOLog("[YUDI-GMU] p6 hfiok=0x%x\\n", r->hfi_status);\n    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;'),
+              ]
+              for old, new in grepls:
+                  assert old in gtxt, f"ShengGmu.c missing: {old}"
+                  gtxt = gtxt.replace(old, new, 1)
+              gmu_c.write_text(gtxt)
+              print(f"Patched {gmu_c} for SM8475 GMU cold-start + phase IOLog")
+
+          # SM8475 (yudi) Adreno SMMU mask 0x400: attach both SID and SID|0x400 for GMU (5, 0x405) and GPU (0, 1, 0x400, 0x401)
+          for gmu_ctx in Path(".").rglob("NativeAdrenoGmuContext.cpp"):
+              ctxt = gmu_ctx.read_text()
+              old = "        const ArmSmmu4KStream route{slot,sid};\n        status=smmu_.attach(&route,1);"
+              new = "        const ArmSmmu4KStream route[2]={{slot,sid},{slot+1,uint16_t(sid|0x400u)}};\n        status=smmu_.attach(route,2);"
+              if old in ctxt:
+                  gmu_ctx.write_text(ctxt.replace(old, new, 1))
+                  print(f"Patched {gmu_ctx} for GMU SID 5+0x405")
+          for gpu_ctx in Path(".").rglob("NativeAdrenoGpuContext.cpp"):
+              ctxt = gpu_ctx.read_text()
+              old = "        const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};\n        status=smmu_.attach(routes,2);"
+              new = "        const ArmSmmu4KStream routes[4]={{slots[0],sids[0]},{slots[1],sids[1]},{slots[0]+4,uint16_t(sids[0]|0x400u)},{slots[1]+4,uint16_t(sids[1]|0x400u)}};\n        status=smmu_.attach(routes,4);"
+              if old in ctxt:
+                  gpu_ctx.write_text(ctxt.replace(old, new, 1))
+                  print(f"Patched {gpu_ctx} for GPU SID 0+1+0x400+0x401")
           PY
 
       - name: Compile XNU 12377.121.6 kernel (and prelink if enabled)
