@@ -169,6 +169,8 @@ jobs:
                "gVoteInputs.chip_id = 0x07030002;"),
               ("constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};",
                "constexpr uint32_t kGpuMHz[9] = {0, 220, 317, 439, 515, 580, 645, 710, 765};"),
+              ("void setRow(unsigned slot, const char *text) {\n",
+               "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n"),
           ]
           for old, new in prepls:
               assert old in ptxt, f"GpuPowerProbe.cpp missing: {old}"
