@@ -287,6 +287,26 @@ def compile_cpp(src, dst, extra=()):
     run(cmd, cwd=r['directory'])
 
 
+def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
+    rc = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / recipe).read_text().strip().rstrip(','))
+    cmd, args, i = [], rc['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == rc['file']:
+            cmd.append(str(src))
+        elif value in ('-o', '-MF', '-MT', '-MJ'):
+            if value == '-o':
+                cmd += ['-o', str(dst)]
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng'), *extra]
+    run(cmd, cwd=rc['directory'])
+
+
 KITS = ROOT / 'kits/sheng'
 # Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
@@ -518,6 +538,642 @@ gpu_inc = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoF
 compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', gpu_inc)
 print('GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o (SM8475 Adreno 730v3)')
 
+# 3d. SM8475 (yudi) HID + Novatek NT36532 SPI Touchscreen + PMK8350/PM8350 Buttons
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)
+HID_OUT = OUT / 'yudi-hid'
+HID_OUT.mkdir(parents=True, exist_ok=True)
+hid_inc = HID_OUT / 'include'
+hid_ref = ROOT / 'refer/IOHIDFamily'
+require((hid_ref / 'IOHIDFamily/IOHIDDevice.h').is_file(), f'IOHIDFamily refer source missing at {hid_ref}')
+import shutil
+for src_dir, rel in ((hid_ref / 'IOHIDFamily', 'IOKit/hid'),
+                     (hid_ref / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+    dst_dir = hid_inc / rel
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for hp in sorted(src_dir.glob('*.h')):
+        shutil.copyfile(hp, dst_dir / hp.name)
+shutil.copyfile(Path(macsdk) / 'usr/include/TargetConditionals.h', hid_inc / 'TargetConditionals.h')
+
+hid_src_orig = DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp'
+require(hid_src_orig.is_file(), f'Missing {hid_src_orig}')
+hid_src = HID_OUT / 'NativeHidInput.cpp'
+hid_txt = hid_src_orig.read_text()
+# Patch panel dimensions from sheng (3048x2032) to yudi (2880x1800)
+for old, new in [
+    ('48*65536/3048,kEdgeY=48*65536/2032', '48*65536/2880,kEdgeY=48*65536/1800'),
+    ('transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320)',
+     'transformCoordinate(xs[i],28800),y=transformCoordinate(ys[i],18000)'),
+]:
+    require(old in hid_txt, f'NativeHidInput.cpp missing: {old}')
+    hid_txt = hid_txt.replace(old, new, 1)
+hid_src.write_text(hid_txt)
+
+compile_cpp(hid_src, HID_OUT / 'NativeHidInput.o', (
+    '-I', str(hid_inc),
+    '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Versions/A/Headers',
+    '-DNATIVE_HID_SOURCE_API=1',
+    '-mgeneral-regs-only',
+))
+hid_abi = json.loads(Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json').read_text())
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+hid_by_div = {}
+for i, (_, d) in enumerate(hid_slots):
+    hid_by_div.setdefault(d, []).append(i)
+hid_raw = (HID_OUT / 'NativeHidInput.o').read_bytes()
+hid_found = object_symbols(hid_raw)
+hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+hid_slot_of = {}
+for vt_name in hid_vtables:
+    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+        if entry and '11IOHIDDevice' in entry[0]:
+            require(hid_slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot')
+for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    if name in hid_slot_of:
+        slot = hid_slot_of[name]
+    else:
+        matches = hid_by_div.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot')
+        slot = matches[0]
+    require(slot not in hid_pure, f'{name}: not abstract')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+for vt_name in hid_vtables:
+    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    require(all(entries), f'{vt_name}: {len(hid_slots)} IOHIDDevice entries')
+    for i, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                f'{vt_name} slot {i} ({name}) diversity {hid_slots[i][1]:#x}')
+        if '11IOHIDDevice' in name:
+            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) original entry')
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+hid_text, hid_addrs = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_bindings.items()):
+    if name in HID_DATA:
+        hid_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(HID_OUT / 'hid-bindings.S').write_text(hid_text)
+(HID_OUT / 'hid-addresses.S').write_text(hid_addrs)
+for stem in ('hid-bindings', 'hid-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / (stem + '.S'), '-o', HID_OUT / (stem + '.o')])
+hid_late = HID_OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     HID_OUT / 'NativeHidInput.o', hid_late])
+
+compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o')
+compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgeneral-regs-only',))
+compile_cpp(KITS / 'ButtonProbe.cpp', HID_OUT / 'ButtonProbe.o', ('-I', str(KITS), '-mgeneral-regs-only'))
+
+touch_fw_path = DEVICE / 'firmware/novatek/novatek_nt36532_m80_fw_csot.bin'
+require(touch_fw_path.is_file(), f'Missing yudi Novatek touch firmware at {touch_fw_path}')
+touch_fw_bytes = touch_fw_path.read_bytes()
+require(hashlib.sha256(touch_fw_bytes).hexdigest() == 'ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4',
+        'novatek_nt36532_m80_fw_csot.bin sha256 mismatch')
+(HID_OUT / 'NvtFirmware.c').write_text(
+    '/* Xiaomi yudi OEM Novatek NT36532 firmware */\n#include <stdint.h>\n'
+    f'const uint32_t native_touch_firmware_size = {len(touch_fw_bytes)};\n'
+    f'__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[{len(touch_fw_bytes)}] = {{'
+    + ','.join(str(b) for b in touch_fw_bytes) + '};\n'
+)
+compile_c(HID_OUT / 'NvtFirmware.c', HID_OUT / 'NvtFirmware.o')
+print(f'HID+Touch+Buttons: {len(hid_bindings)} IOHIDDevice bindings, NT36532 fw={len(touch_fw_bytes)} B')
+
+# 3e. SM8475 (yudi) Dual KTZ8866 Backlight (QUP0 SE1 @ 0x984000 + QUP0 SE5 @ 0x994000) + GeniI2c
+BL_OUT = OUT / 'yudi-backlight'
+BL_OUT.mkdir(parents=True, exist_ok=True)
+compile_c(KITS / 'GeniI2c.c', BL_OUT / 'GeniI2c.o')
+compile_cpp(KITS / 'BacklightProbe.cpp', BL_OUT / 'BacklightProbe.o', ('-I', str(KITS)))
+
+bl_src = BL_OUT / 'AppleARMBacklight.cpp'
+bl_txt = (KITS / 'AppleARMBacklight.cpp').read_text()
+bl_repls = [
+    ('extern "C" {extern volatile int32_t native_backlight_stats[16];}',
+     'extern "C" {extern volatile int32_t native_backlight_stats[16];}\n'
+     'extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));\n'
+     'static volatile uint32_t gSe5External;\n'
+     'class ShengBacklight;\n'
+     'static ShengBacklight *volatile gSe5Owner;'),
+    ('void seIrq(void *context) {\n    const unsigned index = (unsigned)(uintptr_t)context;',
+     'void seIrq(void *context) {\n    const unsigned index = (unsigned)(uintptr_t)context;\n'
+     '    if (index == 1 && __atomic_load_n(&gSe5External, __ATOMIC_ACQUIRE)) return;'),
+    ('constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;',
+     'constexpr uint64_t kGcc = 0x100000, kSeA = 0x984000, kSeB = 0x994000;'),
+    ('constexpr uint32_t kSpi[2] = {354, 466};',
+     'constexpr uint32_t kSpi[2] = {602, 606};'),
+    ('constexpr uint32_t kGccVote = 0x52008;',
+     'constexpr uint32_t kGccVote = 0x62008;'),
+    ('constexpr uint32_t kVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 23) | (1u << 7) | (1u << 8) | (1u << 12);',
+     'constexpr uint32_t kVoteBits = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 11) | (1u << 15);'),
+    ('constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x23140, 0x23144, 0x1703c};',
+     'constexpr uint32_t kHalt[] = {0x3300c, 0x33000, 0x27004, 0x27008, 0x27140, 0x27610};'),
+    ('if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000))',
+     'if (!mapWindow(gGcc, kGcc, 0x70000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000))'),
+    ('        loop->runAction(&ShengBacklight::begin, this);\n        return true;\n    }',
+     '        __atomic_store_n(&gSe5Owner, this, __ATOMIC_RELEASE);\n'
+     '        loop->runAction(&ShengBacklight::begin, this);\n'
+     '        return true;\n    }\n'
+     '    struct Se5Req { uint8_t addr, reg, val; int isRead; uint8_t *out; int rc; };\n'
+     '    static IOReturn se5ExternalAction(OSObject *owner, void *arg0, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);\n'
+     '        Se5Req *req = static_cast<Se5Req *>(arg0);\n'
+     '        if (!self || !req || !gSe[1].va) { if (req) req->rc = -1; return kIOReturnSuccess; }\n'
+     '        for (unsigned w = 0; w < 30 && geni_i2c_busy(&self->engine[1].bus); ++w) { self->service(); IOSleep(1); }\n'
+     '        __atomic_store_n(&gSe5External, 1u, __ATOMIC_RELEASE);\n'
+     '        if (self->irqMode && armcpu_spi_mask) armcpu_spi_mask(32 + kSpi[1], true);\n'
+     '        __asm__ volatile("dsb sy" ::: "memory");\n'
+     '        volatile uint32_t *se = gSe[1].va;\n'
+     '        const GeniIo io = {ioRead, ioWrite, (void *)se};\n'
+     '        GeniI2c tmp = {}; uint32_t cfg = 0;\n'
+     '        bool ok = geni_i2c_prepare(&tmp, &io, req->addr, &cfg) == 0;\n'
+     '        if (ok) ok = (req->isRead ? geni_i2c_start_read(&tmp, req->reg) : geni_i2c_start_write(&tmp, req->reg, req->val)) == 0;\n'
+     '        for (unsigned step = 0; ok && step < 3; ++step) {\n'
+     '            bool done = false;\n'
+     '            for (unsigned i = 0; i < 2500; ++i) {\n'
+     '                const uint32_t st = rd(se, GENI_M_IRQ_STATUS);\n'
+     '                if (st) {\n'
+     '                    if (st & GENI_M_TX_WATERMARK) wr(se, GENI_TX_WATERMARK, 0);\n'
+     '                    wr(se, GENI_M_IRQ_CLEAR, st);\n'
+     '                    const int r = geni_i2c_event(&tmp, st);\n'
+     '                    if (r == GeniDone) { done = true; break; }\n'
+     '                    if (r == GeniFailed) { ok = false; break; }\n'
+     '                }\n'
+     '                IODelay(10);\n'
+     '            }\n'
+     '            if (done) break;\n'
+     '            if (!ok || geni_i2c_timeout(&tmp) != GeniPending) { ok = false; break; }\n'
+     '        }\n'
+     '        if (ok && req->isRead && req->out) *req->out = tmp.data;\n'
+     '        if (self->engine[1].usable) { (void)geni_i2c_prepare(&self->engine[1].bus, &io, kAddress, &cfg); }\n'
+     '        wr(se, GENI_M_IRQ_CLEAR, 0xffffffffu);\n'
+     '        __atomic_store_n(&gSe5External, 0u, __ATOMIC_RELEASE);\n'
+     '        if (self->irqMode && armcpu_spi_mask) armcpu_spi_mask(32 + kSpi[1], false);\n'
+     '        req->rc = ok ? 0 : 1;\n'
+     '        return kIOReturnSuccess;\n'
+     '    }\n'
+     '    int runSe5External(uint8_t addr, uint8_t reg, uint8_t val, int isRead, uint8_t *out) {\n'
+     '        if (!loop) return -1;\n'
+     '        Se5Req req = {addr, reg, val, isRead, out, -1};\n'
+     '        loop->runAction(&ShengBacklight::se5ExternalAction, this, &req);\n'
+     '        return req.rc;\n'
+     '    }'),
+    ('extern "C" void sheng_backlight_lid(bool closed) {',
+     'extern "C" int yudi_se5_i2c_xfer(uint8_t addr, uint8_t reg, uint8_t val, int is_read, uint8_t *out) {\n'
+     '    ShengBacklight *owner = __atomic_load_n(&gSe5Owner, __ATOMIC_ACQUIRE);\n'
+     '    return owner ? owner->runSe5External(addr, reg, val, is_read, out) : -1;\n'
+     '}\n'
+     'extern "C" void sheng_backlight_lid(bool closed) {'),
+]
+for old, new in bl_repls:
+    require(old in bl_txt, f'AppleARMBacklight.cpp missing: {old}')
+    bl_txt = bl_txt.replace(old, new, 1)
+# Ensure SE1 (gpio4/5) and SE5 (gpio206/207) I2C timing is programmed if ABL left CLK_CFG unset
+bl_init_old = '    const bool usable[2] = {true, true};'
+bl_init_new = '''    // Ensure SM8475 QUP0 SE1/SE5 GENI I2C timing is configured if bootloader left CLK_CFG unset
+    const uint32_t seRcg[2] = {0x27148u, 0x27618u};
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        volatile uint32_t *se = gSe[idx].va;
+        if (((rd(se, GENI_FW_REVISION) >> 8) & 0xffu) == GENI_PROTO_I2C && !(rd(se, GENI_CLK_CFG) & 1u)) {
+            unsigned lv = 0;
+            if (rd(gGcc.va, seRcg[idx] + 0x14u) & 1u) {
+                for (unsigned l = 0; l < 8; ++l) {
+                    const uint32_t c = rd(gGcc.va, seRcg[idx] + 0x1cu + 4u * l);
+                    if (((c >> 8) & 7u) == 0 && ((c >> 12) & 3u) == 0 && (c & 31u) <= 1) { lv = l; break; }
+                }
+            }
+            wr(se, 0x28u, rd(se, 0x28u) | 0x7fu);
+            wr(se, 0xe30u, rd(se, 0xe30u) | 0xfu);
+            wr(se, 0x24u, 0x7fu);
+            wr(se, 0x20u, 1u);
+            wr(se, 0xe18u, 0u);
+            wr(se, 0xe1cu, rd(se, 0xe1cu) | 0xcu);
+            wr(se, 0x7cu, lv);
+            wr(se, GENI_CLK_CFG, (7u << 4) | 1u);
+            wr(se, GENI_SCL_COUNTERS, (10u << 20) | (12u << 10) | 26u);
+        }
+    }
+    const bool usable[2] = {true, true};'''
+require(bl_init_old in bl_txt, 'AppleARMBacklight.cpp missing usable[2]')
+bl_txt = bl_txt.replace(bl_init_old, bl_init_new, 1)
+bl_src.write_text(bl_txt)
+
+compile_cpp(bl_src, BL_OUT / 'AppleARMBacklight.o', ('-I', str(KITS)))
+bl_late = BL_OUT / 'AppleARMBacklight.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_AppleARMBacklight.cpp',
+     BL_OUT / 'AppleARMBacklight.o', bl_late])
+print('Backlight: compiled dual KTZ8866 (SE1 0x984000 + SE5 0x994000)')
+
+# 3f. SM8475 (yudi) USB-C Device (AppleUSBXDCI) + Host (AppleUSBXHCI) via QcomDwc3 + NXP eusb2_repeater@4f
+USB_SRC = DEVICE / 'drivers/QcomDwc3'
+require((USB_SRC / 'QcomDwc3.cpp').is_file(), f'Missing {USB_SRC / "QcomDwc3.cpp"}')
+USB_OUT = OUT / 'yudi-usb'
+USB_OUT.mkdir(parents=True, exist_ok=True)
+compile_c(KITS / 'QcomRpmh.c', USB_OUT / 'QcomRpmh.o')
+
+usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json').read_text())
+usb_slots = [(int(t, 16), int(d, 16)) for t, d in usb_abi['slots']]
+usb_methods = {int(k): v for k, v in usb_abi['methods'].items()}
+usb_pure = {i for i, (t, _) in enumerate(usb_slots) if t == PURE_TARGET}
+usb_names = ({int(k): v for k, v in usb_abi['macros'].items()} if 'macros' in usb_abi else
+             {179: 'XDCI_KEEP_CONFIGURATIONS', 227: 'XDCI_DESIRED_POWER', 267: 'XDCI_TRANSPORT_ACTIVE', 268: 'XDCI_POWER_ON',
+              269: 'XDCI_POWER_OFF', 270: 'XDCI_PARAMETERS', 275: 'XDCI_CONTROLLER_RESET', 277: 'XDCI_PERIODIC_USAGE',
+              278: 'XDCI_PERIODIC_SET'})
+usb_header = '// Generated from reviewed AppleUSBXDCI fixture\n#pragma once\n#include <IOKit/IOService.h>\n'
+for slot, macro in usb_names.items():
+    usb_header += f'#define {macro} {usb_methods[slot]["name"]}\n'
+usb_header += f'''class AppleUSBXDCI : public IOService {{
+ OSDeclareAbstractStructors(AppleUSBXDCI)
+ unsigned char originalPrivate[{usb_abi['instance_size']}-sizeof(IOService)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool terminate(IOOptionBits options=0) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn callPlatformFunction(const OSSymbol *,bool,void *,void *,void *,void *) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+ unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
+ unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+'''
+for i in range(usb_abi.get('base_slots', 168), len(usb_slots)):
+    m = usb_methods[i]
+    suffix = '=0' if i in usb_pure else ''
+    usb_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]}){suffix};\n'
+usb_header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={usb_abi["instance_size"]},"Original controller instance size");\n'
+(USB_OUT / 'OriginalUsbXdciABI.h').write_text(usb_header)
+
+xhci_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json').read_text())
+xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
+xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
+              {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
+xhci_header = '// Generated from reviewed AppleUSBXHCI fixture\n#pragma once\n#include <IOKit/IOService.h>\n'
+for slot, macro in xhci_names.items():
+    xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
+xhci_header += f'''class AppleUSBXHCI : public IOService {{
+ OSDeclareAbstractStructors(AppleUSBXHCI)
+ unsigned char originalPrivate[{xhci_abi['instance_size']}-sizeof(IOService)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ bool didTerminate(IOService *,IOOptionBits,bool *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ void registerService(IOOptionBits options=0) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool open(IOService *,IOOptionBits options=0,void *arg=nullptr) override;
+ void close(IOService *,IOOptionBits options=0) override;
+ bool handleOpen(IOService *,IOOptionBits,void *) override;
+ bool handleClose(IOService *,IOOptionBits) override;
+ bool handleIsOpen(const IOService *) const override;
+ bool terminate(IOOptionBits options=0) override;
+ bool matchPropertyTable(OSDictionary *,SInt32 *) override;
+ bool attach(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn message(UInt32,IOService *,void *arg=nullptr) override;
+ void PMstop() override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+ unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
+ unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+'''
+for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
+    m = xhci_methods[i]
+    xhci_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]});\n'
+xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
+(USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
+
+# Patch QcomDwc3.cpp for SM8475 (yudi): cmd-db 0x80860000, SID 0x00, TCS 4, SM8475 rails/GCC/NXP repeater@4f/eUSB2 PHY/safe SMMU bank
+dwc_src = USB_OUT / 'QcomDwc3.cpp'
+dwc_txt = (USB_SRC / 'QcomDwc3.cpp').read_text()
+dwc_repls = [
+    ('bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);',
+     'inline bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) { *reg = (*reg & ~clear) | set; __asm__ volatile("dsb sy" ::: "memory"); return true; }\n'
+     'int yudi_se5_i2c_xfer(uint8_t, uint8_t, uint8_t, int, uint8_t *);'),
+    ('    kPhy = 0x088e3000, kSmmu = 0x15000000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;\n'
+     'constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;\n'
+     'constexpr unsigned kOwnedTcs = 2;',
+     '    kPhy = 0x088e3000, kSmmu = 0x15000000, kRsc = 0x17a20000, kCmdDb = 0x80860000;\n'
+     'constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x00;\n'
+     'constexpr unsigned kOwnedTcs = 4;'),
+    ('            {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};',
+     '            {"ldob5", 880}, {"ldoc10", 1200}, {"smpb10", 1800}, {"ldob2", 3075}};'),
+    ('        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res)) {\n'
+     '            uint32_t vote = 0x400;\n'
+     '            if (res.level_count >= 3 && (res.levels[0] | (uint32_t)res.levels[1] << 16) && res.levels[2]) {\n'
+     '                const uint64_t unit = res.levels[0] | (uint32_t)res.levels[1] << 16;\n'
+     '                const uint64_t x = (((2500000ull * res.levels[2] + 15) / 16) * 1000 + unit - 1) / unit;\n'
+     '                vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;\n'
+     '            }\n'
+     '            send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote);\n'
+     '            native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;\n'
+     '        } else ok = false;',
+     '        if (ok && (!qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res) || !qcom_cmd_db_find(db, kCmdDbSize, "SN0", &res))) {\n'
+     '            uint32_t vote = 0x400;\n'
+     '            if (res.level_count >= 3 && (res.levels[0] | (uint32_t)res.levels[1] << 16) && res.levels[2]) {\n'
+     '                const uint64_t unit = res.levels[0] | (uint32_t)res.levels[1] << 16;\n'
+     '                const uint64_t x = (((2500000ull * res.levels[2] + 15) / 16) * 1000 + unit - 1) / unit;\n'
+     '                vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;\n'
+     '            }\n'
+     '            send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote);\n'
+     '            native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;\n'
+     '        }'),
+    ('    return waitBits(reg, 0x80000000u, 0, 100);',
+     '    for (unsigned i = 0; i < 1000; ++i) { const uint32_t v = *reg; if (!(v & 0x80000000u) || (v & 2u)) return true; IODelay(100); } return false;'),
+    ('bool clocksAndResets() {\n'
+     '    // gcc-sm8550.c: USB30_PRIM_BCR 0x39000, QUSB2PHY_PRIM_BCR 0x12000; the core reset of dwc3_qcom_probe, the PHY reset of its init.\n'
+     '    volatile uint32_t *core = gGcc.va + 0x39000 / 4, *phy = gGcc.va + 0x12000 / 4;\n'
+     '    *core = *core | 1u; barrier(); IODelay(20);\n'
+     '    *core = *core & ~1u; barrier();\n'
+     '    // Master 200 MHz from GPLL0 (source 1, half divider 5), mock UTMI 19.2 MHz from XO, as the dtsi assigns them.\n'
+     '    if (!rcg(0x3902c, 1u << 8 | 5u) || !rcg(0x39044, 0)) return false;\n'
+     '    if (!branch(0x39088) || !branch(0x39018) || !branch(0x3908c) || !branch(0x39024) || !branch(0x39028)) return false;\n'
+     '    gTcsrMap.va[0x118 / 4] = gTcsrMap.va[0x118 / 4] | 1u;\n'
+     '    gTcsrMap.va[0x108 / 4] = gTcsrMap.va[0x108 / 4] | 1u;\n'
+     '    barrier();\n'
+     '    *phy = *phy | 1u; barrier(); IODelay(150);\n'
+     '    *phy = *phy & ~1u; barrier();\n'
+     '    return true;\n'
+     '}',
+     'bool clocksAndResets() {\n'
+     '    // gcc-sm8450.c: USB30_PRIM_BCR 0x49000, QUSB2PHY_PRIM_BCR 0x22000, USB_PHY_CFG_AHB2PHY_BCR 0x7a000.\n'
+     '    volatile uint32_t *core = gGcc.va + 0x49000 / 4, *phy = gGcc.va + 0x22000 / 4;\n'
+     '    *core = *core | 1u; barrier(); IODelay(20);\n'
+     '    *core = *core & ~1u; barrier();\n'
+     '    if (!rcg(0x49028, 1u << 8 | 5u) || !rcg(0x49040, 0)) return false;\n'
+     '    if (!branch(0x49088) || !branch(0x49018) || !branch(0x49084) || !branch(0x49020) || !branch(0x49024) || !branch(0x9c00c)) return false;\n'
+     '    *phy = *phy | 1u; barrier(); IODelay(150);\n'
+     '    *phy = *phy & ~1u; barrier();\n'
+     '    return true;\n'
+     '}'),
+    ('bool repeater(bool init, bool host) {\n'
+     '    Region core = {}, cnfg = {}, obs = {}, chn = {};\n'
+     '    if (!mapRegion(core, 0xc400000, 0x3000) || !mapRegion(cnfg, 0xc42d000, 0x1000 * 2)) return false;\n'
+     '    Spmi s = {core.va, cnfg.va, nullptr, nullptr, 0, 0, -1};\n'
+     '    const uint32_t count = core.va[0x4 / 4] & 0x7ffu;\n'
+     '    for (uint32_t i = 0; i < count && i < 1024; ++i) {\n'
+     '        const uint32_t map = core.va[(0x2000 + 4 * i) / 4];\n'
+     '        if (((map >> 8) & 0xfffu) != 0x7fdu) continue;   // SID 7, peripheral 0xfd\n'
+     '        const int owner = (int)(cnfg.va[i] & 7u);\n'
+     '        if (s.apid < 0 || owner == 0) s.apid = (int)i;\n'
+     '    }\n'
+     '    bool ok = s.apid >= 0 && mapRegion(obs, 0xc440000, 0x20ull * (uint32_t)(s.apid + 1)) && mapRegion(chn, 0xc500000, 0x1000ull * (uint32_t)(s.apid + 1));\n'
+     '    if (ok) {\n'
+     '        s.obs = obs.va; s.chn = chn.va;\n'
+     '        if (init) {\n'
+     '            ok = spmiWrite(s, kQcomRepeaterEnable, kQcomRepeaterEnableBit);\n'
+     '            for (const auto &t : kQcomRepeaterTune) ok = ok && spmiWrite(s, t.offset, t.value);\n'
+     '        }\n'
+     '        const uint8_t force = host ? 1u << 6 : 0;   // F_CLK_19P2M_EN, V_CLK_19P2M_EN\n'
+     '        ok = ok && spmiWrite(s, kQcomRepeaterForceEn5, force) && spmiWrite(s, kQcomRepeaterForceVal5, force);\n'
+     '        if (init) {\n'
+     '            IODelay(50);\n'
+     '            uint8_t status = 0;\n'
+     '            ok = ok && spmiRead(s, kQcomRepeaterStatus, &status);\n'
+     '            native_usb_stats[8] = status | (uint32_t)s.apid << 16;\n'
+     '            ok = ok && (status & kQcomRepeaterOk);\n'
+     '        }\n'
+     '    }\n'
+     '    Region *regions[] = {&core, &cnfg, &obs, &chn};\n'
+     '    for (Region *r : regions) if (r->map) r->map->release();\n'
+     '    return ok;\n'
+     '}\n'
+     'void phyInit() {\n'
+     '    for (const auto &w : kQcomEusb2Init) {\n'
+     '        volatile uint32_t *reg = gPhy.va + w.offset / 4;\n'
+     '        *reg = (*reg & ~(uint32_t)w.mask) | w.value;\n'
+     '        barrier();\n'
+     '    }\n'
+     '}',
+     'static uint32_t yudiI2cRd(void *ctx, uint32_t reg) { return static_cast<volatile uint32_t *>(ctx)[reg / 4]; }\n'
+     'static void yudiI2cWr(void *ctx, uint32_t reg, uint32_t val) { static_cast<volatile uint32_t *>(ctx)[reg / 4] = val; barrier(); }\n'
+     'static bool yudiI2cWait(GeniI2c *bus, volatile uint32_t *se) {\n'
+     '    for (unsigned step = 0; step < 3; ++step) {\n'
+     '        for (unsigned i = 0; i < 2500; ++i) {\n'
+     '            const uint32_t st = se[GENI_M_IRQ_STATUS / 4];\n'
+     '            if (st) {\n'
+     '                if (st & GENI_M_TX_WATERMARK) se[GENI_TX_WATERMARK / 4] = 0;\n'
+     '                se[GENI_M_IRQ_CLEAR / 4] = st;\n'
+     '                const int r = geni_i2c_event(bus, st);\n'
+     '                if (r == GeniDone) return true;\n'
+     '                if (r == GeniFailed) return false;\n'
+     '            }\n'
+     '            IODelay(10);\n'
+     '        }\n'
+     '        if (geni_i2c_timeout(bus) != GeniPending) return false;\n'
+     '    }\n'
+     '    return false;\n'
+     '}\n'
+     'bool repeater(bool init, bool host) {\n'
+     '    // Xiaomi yudi SM8475 NXP eusb2_repeater@4f on QUP0 SE5 (i2c@994000, gpio206/207, shared with ktz8866b@11)\n'
+     '    static const uint8_t devSeq[4][2]  = {{0x06, 0x40}, {0x07, 0x01}, {0x08, 0x65}, {0x0a, 0x03}};\n'
+     '    static const uint8_t hostSeq[4][2] = {{0x06, 0x30}, {0x07, 0x00}, {0x08, 0x64}, {0x0a, 0x03}};\n'
+     '    const auto &seq = host ? hostSeq : devSeq;\n'
+     '    if (true) {\n'
+     '        uint8_t rev = 0;\n'
+     '        int rc = init ? yudi_se5_i2c_xfer(0x4f, 0x13, 0, 1, &rev) : yudi_se5_i2c_xfer(0x4f, seq[0][0], seq[0][1], 0, nullptr);\n'
+     '        if (rc >= 0) {\n'
+     '            bool ok = (rc == 0);\n'
+     '            if (ok && init) native_usb_stats[8] = rev | 0x4f0000u;\n'
+     '            for (unsigned i = (init ? 0u : 1u); i < 4 && ok; ++i) ok = yudi_se5_i2c_xfer(0x4f, seq[i][0], seq[i][1], 0, nullptr) == 0;\n'
+     '            return ok;\n'
+     '        }\n'
+     '    }\n'
+     '    Region se5 = {}, tlmm = {};\n'
+     '    if (!mapRegion(se5, 0x994000, 0x4000) || !mapRegion(tlmm, 0xf100000, 0xd0000)) {\n'
+     '        if (se5.map) se5.map->release(); if (tlmm.map) tlmm.map->release(); return false;\n'
+     '    }\n'
+     '    sm8550_gcc_update32(gGcc.va + 0x62008 / 4, 0, (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15));\n'
+     '    for (unsigned i = 0; i < 200 && (se5.va[0x40 / 4] & 3u); ++i) IOSleep(1);\n'
+     '    const unsigned pins[2] = {206u, 207u};\n'
+     '    for (unsigned p : pins) {\n'
+     '        uint32_t old = tlmm.va[(p * 0x1000u) / 4];\n'
+     '        uint32_t cfg = (old & ~0x3ffu) | 3u | (1u << 2);\n'
+     '        if (old & (1u << 11)) cfg |= 1u << 12;\n'
+     '        tlmm.va[(p * 0x1000u) / 4] = cfg;\n'
+     '    }\n'
+     '    barrier();\n'
+     '    volatile uint32_t *se = se5.va;\n'
+     '    if (!(se[GENI_CLK_CFG / 4] & 1u)) {\n'
+     '        unsigned lv = 0;\n'
+     '        for (unsigned i = 0; i < 8; ++i) {\n'
+     '            const uint32_t c = gGcc.va[(0x27618 + 0x1c + 4 * i) / 4];\n'
+     '            if (((c >> 8) & 7u) == 0 && ((c >> 12) & 3u) == 0 && (c & 31u) <= 1) { lv = i; break; }\n'
+     '        }\n'
+     '        se[0x28 / 4] = se[0x28 / 4] | 0x7fu; se[0xe30 / 4] = se[0xe30 / 4] | 0xfu;\n'
+     '        se[0x24 / 4] = 0x7fu; se[0x20 / 4] = 1u; se[0xe18 / 4] = 0u;\n'
+     '        se[0xe1c / 4] = se[0xe1c / 4] | 0xcu;\n'
+     '        se[0x7c / 4] = lv; se[GENI_CLK_CFG / 4] = 0x21u;\n'
+     '        se[GENI_SCL_COUNTERS / 4] = (5u << 20) | (11u << 10) | 22u;\n'
+     '        barrier();\n'
+     '    }\n'
+     '    GeniI2c bus = {};\n'
+     '    const GeniIo io = {yudiI2cRd, yudiI2cWr, const_cast<uint32_t *>(se)};\n'
+     '    uint32_t cfg = 0;\n'
+     '    bool ok = geni_i2c_prepare(&bus, &io, 0x4f, &cfg) == 0;\n'
+     '    if (ok && init) {\n'
+     '        uint8_t rev = 0;\n'
+     '        ok = geni_i2c_start_read(&bus, 0x13) == 0 && yudiI2cWait(&bus, se);\n'
+     '        if (ok) { rev = bus.data; native_usb_stats[8] = rev | 0x4f0000u; }\n'
+     '    }\n'
+     '    for (unsigned i = 0; i < 4 && ok; ++i) {\n'
+     '        ok = geni_i2c_start_write(&bus, seq[i][0], seq[i][1]) == 0 && yudiI2cWait(&bus, se);\n'
+     '    }\n'
+     '    se5.map->release(); tlmm.map->release();\n'
+     '    return ok;\n'
+     '}\n'
+     'void phyInit() {\n'
+     '    // SM8475 SNPS eUSB2 19.2 MHz XO sequence (verified on SM8475 PongUsbPhy.h)\n'
+     '    static const uint32_t prog[][3] = {\n'
+     '        {0x94,2,2},{0x50,2,2},{0x54,9,9},{0x130,4,4},{0x98,0x40,0},{0xb8,1,1},\n'
+     '        {0x54,0x70,0},{0x5c,0xff,0x90},{0x60,0xf,1},{0x60,0xf0,0},\n'
+     '        {0x58,0xfe,2},{0x68,0xfc,0x20},{0x68,3,1},{0x6c,0x1f,0x10},\n'
+     '        {0x70,7,0},{0x6c,0xc0,0x40},{0x64,0x10,0x10},{0x64,0xc,0xc},\n'
+     '        {0x3c,1,1},{0x54,2,2},{0x54,4,0},{0x50,2,0},{0x64,8,0}\n'
+     '    };\n'
+     '    for (const auto &w : prog) {\n'
+     '        volatile uint32_t *reg = gPhy.va + w[0] / 4;\n'
+     '        *reg = (*reg & ~w[1]) | (w[2] & w[1]);\n'
+     '        barrier();\n'
+     '    }\n'
+     '}'),
+    ('    if (groups > 128) groups = 128;',
+     '    if (groups > 120) groups = 120;'),
+    ('        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {IOLog("qcom-dwc3: stream already mapped %x %x\\n", smr, s2cr); return false;}',
+     '        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {\n'
+     '            if (((smr >> 16) & 0x7fff) != 0) {IOLog("qcom-dwc3: masked stream conflict %x %x\\n", smr, s2cr); return false;}\n'
+     '            IOLog("[YUDI-USB] reusing ABL SMR slot %u (%x -> %x)\\n", i, smr, s2cr);\n'
+     '            slot = i;\n'
+     '        }'),
+    ('    for (unsigned b = banks - 1; b-- > 0;) {\n'
+     '        if ((used[b / 64] >> (b % 64)) & 1) continue;\n'
+     '        if (gSmmu.va[(pages + b) * 1024] & 1u) continue;\n'
+     '        bank = b;\n'
+     '        break;\n'
+     '    }',
+     '    // SM8475 apps_smmu@15000000: avoid TZ-protected top context banks (>= 48); search safe mid banks 22..44.\n'
+     '    for (unsigned b = 22; b < banks && b < 45; ++b) {\n'
+     '        if ((used[b / 64] >> (b % 64)) & 1) continue;\n'
+     '        if (gSmmu.va[(pages + b) * 1024] & 1u) continue;\n'
+     '        bank = b;\n'
+     '        break;\n'
+     '    }'),
+    ('    if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||\n'
+     '        !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}\n'
+     '    gScratch.va += (kQscratch & 0xfff) / 4;\n'
+     '    stage(2);\n'
+     '    if (!powerRails()) {stage(-2); return false;}\n'
+     '    stage(3);\n'
+     '    if (!gdsc(0x50018, 6) || !gdsc(0x39004, 5)) {stage(-3); return false;}\n'
+     '    stage(4);\n'
+     '    if (!clocksAndResets()) {stage(-4); return false;}\n'
+     '    stage(5);\n'
+     '    if (!smmuIdentity()) {stage(-5); return false;}\n'
+     '    stage(6);\n'
+     '    if (!repeater(true, false)) {stage(-6); return false;}\n'
+     '    stage(7);\n'
+     '    phyInit();\n'
+     '    IOSleep(2);\n'
+     '    gSuperSpeed = superSpeedInit();\n'
+     '    if (!gSuperSpeed) selectUtmiClock();',
+     '    if (!mapRegion(gGcc, kGcc, 0xa0000) || !mapRegion(gPhy, kPhy, 0x1000) ||\n'
+     '        !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); IOLog("[YUDI-USB] map fail\\n"); return false;}\n'
+     '    gScratch.va += (kQscratch & 0xfff) / 4;\n'
+     '    stage(2);\n'
+     '    if (!powerRails()) {stage(-2); IOLog("[YUDI-USB] rails fail 0x%x\\n", native_usb_stats[9]); return false;}\n'
+     '    stage(3);\n'
+     '    if (!gdsc(0x49004, 5)) {stage(-3); IOLog("[YUDI-USB] gdsc fail 0x%x\\n", native_usb_stats[5]); return false;}\n'
+     '    stage(4);\n'
+     '    if (!clocksAndResets()) {stage(-4); IOLog("[YUDI-USB] clocks fail\\n"); return false;}\n'
+     '    stage(5);\n'
+     '    if (!smmuIdentity()) {stage(-5); IOLog("[YUDI-USB] smmu fail\\n"); return false;}\n'
+     '    stage(6);\n'
+     '    if (!repeater(true, false)) {stage(-6); IOLog("[YUDI-USB] repeater fail\\n"); return false;}\n'
+     '    stage(7);\n'
+     '    phyInit();\n'
+     '    IOSleep(2);\n'
+     '    gSuperSpeed = false;\n'
+     '    selectUtmiClock();'),
+    ('    stage(9);\n    return true;',
+     '    stage(9);\n    IOLog("[YUDI-USB] bringUp OK id=0x%x smmu=0x%x rep=0x%x\\n", id, native_usb_stats[7], native_usb_stats[8]);\n    return true;'),
+    ('void followOrientation() {',
+     'void followOrientation() { return;'),
+]
+for old, new in dwc_repls:
+    require(old in dwc_txt, f'QcomDwc3.cpp missing: {old[:80]}')
+    dwc_txt = dwc_txt.replace(old, new, 1)
+dwc_src.write_text(dwc_txt)
+
+usb_flags = ('-I', str(USB_OUT), '-I', str(USB_SRC), '-I', str(KITS), '-Wno-unused-function', '-Wno-unused-const-variable')
+compile_cpp(dwc_src, USB_OUT / 'QcomDwc3.o', usb_flags)
+compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
+
+usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
+usb_found = object_symbols(usb_raw)
+usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
+usb_vt = '__ZTV12QcomDwc3Xdci'
+usb_entries = object_vtable(usb_raw, usb_found, usb_vt, len(usb_slots))
+require(all(usb_entries), f'{usb_vt}: {len(usb_slots)} AppleUSBXDCI entries')
+for i, (name, word) in enumerate(usb_entries):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == usb_slots[i][1],
+            f'{usb_vt} slot {i} ({name}) diversity {usb_slots[i][1]:#x}')
+    if '12AppleUSBXDCI' in name:
+        require(i not in usb_pure, f'{usb_vt} slot {i} abstract')
+        require(usb_bindings.setdefault(name, usb_slots[i][0] + slide) == usb_slots[i][0] + slide, f'{name} address')
+    elif not name.startswith(('__ZN12QcomDwc3Xdci', '__ZNK12QcomDwc3Xdci')):
+        require(i < usb_abi.get('base_slots', 168), f'{usb_vt} slot {i} inherited')
+usb_slot_by_div = {d: i for i, (_, d) in enumerate(usb_slots)}
+for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXDCI' in n} - set(usb_bindings)):
+    slot = usb_slot_by_div.get(discriminator(name[1:]))
+    require(slot is not None and slot not in usb_pure, f'{name}: concrete AppleUSBXDCI slot')
+    usb_bindings[name] = usb_slots[slot][0] + slide
+
+xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+xhci_vt = '__ZTV12QcomDwc3Xhci'
+xhci_entries = object_vtable(usb_raw, usb_found, xhci_vt, len(xhci_slots))
+require(all(xhci_entries), f'{xhci_vt}: {len(xhci_slots)} AppleUSBXHCI entries')
+for i, (name, word) in enumerate(xhci_entries):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+            f'{xhci_vt} slot {i} ({name}) diversity {xhci_slots[i][1]:#x}')
+    if '12AppleUSBXHCI' in name:
+        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide, f'{name} address')
+    elif not name.startswith(('__ZN12QcomDwc3Xhci', '__ZNK12QcomDwc3Xhci')):
+        require(i < xhci_abi.get('base_slots', 168), f'{xhci_vt} slot {i} inherited')
+XHCI_BASE = xhci_abi.get('base_slots', 168)
+kernel_text = range(*(int(x, 16) for x in xhci_abi['kernel_text']))
+xhci_io = {i for i, (t, _) in enumerate(xhci_slots[:XHCI_BASE]) if t not in kernel_text and i not in (0, 1, 7)}
+for i in sorted(xhci_io):
+    require('12AppleUSBXHCI' in xhci_entries[i][0] or 'QcomDwc3Xhci' in xhci_entries[i][0], f'{xhci_vt} slot {i} override')
+xhci_slot_by_div = {d: i for i, (_, d) in enumerate(xhci_slots)}
+for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXHCI' in n} - set(xhci_bindings)):
+    slot = xhci_slot_by_div.get(discriminator(name[1:]))
+    require(slot is not None, f'{name}: concrete AppleUSBXHCI slot')
+    xhci_bindings[name] = xhci_slots[slot][0] + slide
+usb_bindings.update(xhci_bindings)
+USB_DATA = {'__ZN12AppleUSBXDCI10gMetaClassE', '__ZTV12AppleUSBXDCI', '__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
+usb_text, usb_addrs = '.text\n.p2align 2\n', ''
+for name, va in sorted(usb_bindings.items()):
+    if name in USB_DATA:
+        usb_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        usb_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        usb_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(USB_OUT / 'usb-bindings.S').write_text(usb_text)
+(USB_OUT / 'usb-addresses.S').write_text(usb_addrs)
+for stem in ('usb-bindings', 'usb-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', USB_OUT / (stem + '.S'), '-o', USB_OUT / (stem + '.o')])
+usb_late = USB_OUT / 'QcomDwc3.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_QcomDwc3.cpp',
+     USB_OUT / 'QcomDwc3.o', usb_late])
+print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} verified')
+
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -527,7 +1183,11 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
-     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o'])
+     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
+     hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
+     HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', HID_OUT / 'NvtFirmware.o',
+     BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', bl_late,
+     USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

@@ -118,5 +118,12 @@
             unixnu,adt-name = "timer";
             clock-frequency = <19200000>;
         };
+
+        ufshc@1d84000 {
+            compatible = "qcom,sm8550-ufshc", "qcom,ufshc";
+            unixnu,adt-name = "ufshc";
+            reg = <0x0 0x1d84000 0x0 0x3000>;
+            status = "okay";
+        };
     };
 };
