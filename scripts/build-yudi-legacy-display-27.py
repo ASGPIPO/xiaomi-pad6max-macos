@@ -288,6 +288,83 @@ def compile_cpp(src, dst, extra=()):
 
 
 KITS = ROOT / 'kits/sheng'
+
+
+def yudi_display_diagnostics(src):
+    """Instrument the generated yudi probe only. Do not edit the cached feed."""
+    def replace_once(text, old, new):
+        if text.count(old) != 1:
+            raise ValueError(f'yudi display: expected a single anchor: {old[:72]}')
+        return text.replace(old, new, 1)
+
+    # Leave the native swap, completion and console hand-off paths alone. The
+    # existing background reporter reads counters, never client pointers.
+    anchor = 'static IOReturn wrappedExternal('
+    src = replace_once(src, anchor, r'''static unsigned yudiS6Calls, yudiS6Failures, yudiS6Last;
+static unsigned yudiDisplayMode() {
+    unsigned mode=0;
+    PE_parse_boot_argn("ydisp",&mode,sizeof(mode));
+    return mode==1 || mode==2 ? mode : 0;
+}
+''' + anchor)
+    anchor = '        if(selector==6 && args && args->scalarInput && args->scalarInputCount>=3) {'
+    src = replace_once(src, anchor, r'''        if(selector==6) {
+            __atomic_fetch_add(&yudiS6Calls,1u,__ATOMIC_RELAXED);
+            if(status)__atomic_fetch_add(&yudiS6Failures,1u,__ATOMIC_RELAXED);
+            __atomic_store_n(&yudiS6Last,(unsigned)status,__ATOMIC_RELAXED);
+        }
+''' + anchor)
+    anchor = 'void busyReport(void *, wait_result_t) {'
+    src = replace_once(src, anchor, r'''// Approximate samples. Counts can change between reads.
+static void yudiDisplaySample(unsigned n) {
+#if __has_feature(ptrauth_calls)
+    // interpose() skips signed vtables. There is no selector telemetry here.
+    IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=NA\n",
+        n,native_legacy_stage,native_legacy_pm_stage,native_legacy_registration_calls,
+        native_legacy_client_calls,(unsigned)native_legacy_client_status);
+#else
+    IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=%u/%u/%x\n",
+        n,native_legacy_stage,native_legacy_pm_stage,native_legacy_registration_calls,
+        native_legacy_client_calls,(unsigned)native_legacy_client_status,
+        __atomic_load_n(&yudiS6Calls,__ATOMIC_RELAXED),
+        __atomic_load_n(&yudiS6Failures,__ATOMIC_RELAXED),
+        __atomic_load_n(&yudiS6Last,__ATOMIC_RELAXED));
+#endif
+    IOLog("[YDISP %u] val=%u ok=%u no=%u why=%u size=%ux%u last=%u\n",
+        n,native_legacy_swap_validation_calls,native_legacy_swap_accepted_count,
+        native_legacy_swap_rejected_count,native_legacy_rej_reason,
+        native_legacy_rej_size[0],native_legacy_rej_size[1],native_legacy_swap_validation_reason);
+    IOLog("[YDISP %u] prep=%u/%u xfer=%u/%x retire=%u fallback=%u\n",
+        n,native_legacy_prepare_calls,native_legacy_prepare_reason,native_legacy_transfer_calls,
+        (unsigned)native_legacy_transfer_status,native_legacy_retirement_calls,native_legacy_gpu_fallbacks);
+}
+''' + anchor + '\n    const unsigned yMode=yudiDisplayMode();')
+    anchor = '        IOSleep(10000);\n        IOService *root = IOService::getServiceRoot();'
+    src = replace_once(src, anchor, '''        IOSleep(10000);
+        if(yMode && round<=18)yudiDisplaySample(round);
+        IOService *root = IOService::getServiceRoot();''')
+    # After the original IOKit loop would stop, sample only the counters.
+    # No extra registry traversal and no new thread. Bounded to 18 observations.
+    src = replace_once(src, '        if (!busy && round > 3) break;', '''        if (!busy && round > 3) {
+            if(yMode)for(unsigned more=round+1;more<=18;++more) {
+                IOSleep(10000);
+                yudiDisplaySample(more);
+            }
+            break;
+        }''')
+    # Optional independent test: advertise the real display type while leaving
+    # the DT plane detached. Mode 1 observes the original behaviour unchanged.
+    anchor = 'if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);'
+    return replace_once(src, anchor, r'''const unsigned yMode=yudiDisplayMode();
+                    if(yMode==2 && noDtAttach && data) {
+                        const bool ok=nub->setProperty("device_type",data);
+                        IOLog("[YDISP] type-set=%u\n",(unsigned)ok);
+                    }
+                    if(yMode)IOLog("[YDISP] mode=%u dt-real=%u type=%u\n",yMode,(unsigned)dtAttached,
+                        (unsigned)(nub->getProperty("device_type")!=nullptr));
+                    if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);''')
+
+
 # Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
 probe_txt = (KITS / 'LegacyDisplayProbe.cpp').read_text()
@@ -319,7 +396,7 @@ probe_txt = probe_txt.replace(
     'if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);',
     'if(dtAttached && displayTreeParent)nub->detachFromParent(displayTreeParent,gIODTPlane);'
 )
-probe_src.write_text(probe_txt)
+probe_src.write_text(yudi_display_diagnostics(probe_txt))
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
@@ -543,6 +620,7 @@ sources = [
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources if p.is_file()},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+    generated_display_probe_sha256=sha(probe_src),
     kernelcache_sha256=abi['kernelcache_sha256'],
     compiled_object_sha256=sha(obj),
     archive_sha256=sha(archive),
