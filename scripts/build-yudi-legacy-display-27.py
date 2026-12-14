@@ -358,7 +358,7 @@ def yudi_gpu_diagnostics(src):
     if 'yudiWsSnapshot' in src:
         raise ValueError('yudi GPU: observer already present')
     anchor = 'namespace {\nunsigned mode() {'
-    replace(anchor, '''extern "C" { unsigned yudiWsSnapshot[4]; }
+    replace(anchor, '''extern "C" { unsigned yudiWsSnapshot[4], yudiGpuHistory[8]; }
 static unsigned yudiWsEnabled;
 ''' + anchor)
     replace('int scanProcess(void *proc, void *) {',
@@ -386,6 +386,22 @@ static unsigned yudiWsEnabled;
     __atomic_store_n(&yudiWsEnabled, wsEnabled, __ATOMIC_RELAXED);
 ''' + anchor + '''
     if (wsEnabled) __atomic_store_n(&yudiWsSnapshot[3], gExecListener != nullptr, __ATOMIC_RELAXED);''')
+    # Preserve full Metal status before the row formatter truncates it.
+    anchor = '    const NativeAdrenoMetalDiagView &d = native_adreno_metal_diag;'
+    replace(anchor, anchor + '''
+    __atomic_store_n(&yudiGpuHistory[3],d.ext_entries,__ATOMIC_RELAXED);
+    __atomic_store_n(&yudiGpuHistory[4],d.calls,__ATOMIC_RELAXED);
+    __atomic_store_n(&yudiGpuHistory[5],gMetalStage,__ATOMIC_RELAXED);
+    __atomic_store_n(&yudiGpuHistory[6],gMetalRegistered,__ATOMIC_RELAXED);
+    const unsigned metalStatus=(unsigned)gMetalStatus, apiStatus=d.last_status;
+    if(metalStatus) {
+        __atomic_store_n(&yudiGpuHistory[1],metalStatus,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&yudiGpuHistory[0],1u,__ATOMIC_RELEASE);
+    }
+    if(apiStatus) {
+        __atomic_store_n(&yudiGpuHistory[2],apiStatus,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&yudiGpuHistory[0],2u,__ATOMIC_RELEASE);
+    }''')
     # The GPU console line is injected by the workflow before this builder runs.
     start = 'void setRow(unsigned slot, const char *text) {\n'
     log = r'    IOLog("[YUDI-GPU r%u] %s\n", slot, text);'
@@ -440,6 +456,11 @@ static bool yudiGpuChanged(unsigned slot,const char *text) {
         }
         add(status3 & (1u<<24));add(yudiField(text,'I'));add(yudiField(text,'P'));
         add(yudiField(text,'P',1));add(yudiField(text,'f'));
+        const unsigned fsr=yudiField(text,'f');
+        if(fsr) {
+            __atomic_store_n(&yudiGpuHistory[7],fsr,__ATOMIC_RELAXED);
+            __atomic_fetch_or(&yudiGpuHistory[0],4u,__ATOMIC_RELEASE);
+        }
     } else if(slot==3 && !strncmp(text,"L e",3)) {
         family=11; add(yudiField(text,'e')!=0);add(yudiField(text,'b')!=0);
         add(yudiField(text,'B')!=0);
@@ -479,7 +500,7 @@ static bool yudiGpuChanged(unsigned slot,const char *text) {
 }
 
 
-''' + start + '    if(yudiGpuChanged(slot,text))' + log.lstrip())
+''' + start + '    if(ml_get_interrupts_enabled() && !ml_at_interrupt_context() && yudiGpuChanged(slot,text))' + log.lstrip())
     return src
 
 
@@ -500,7 +521,7 @@ def yudi_display_diagnostics(src):
                         __atomic_store_n(&yudiReady,1u,__ATOMIC_RELEASE);''')
     anchor = 'static IOReturn wrappedExternal('
     src = replace_once(src, anchor, r'''static unsigned yudiS6Calls, yudiS6Failures, yudiS6Last;
-extern "C" unsigned yudiWsSnapshot[4];
+extern "C" unsigned yudiWsSnapshot[4], yudiGpuHistory[8];
 extern "C" unsigned yudiChildState, yudiChildLoad;
 static bool yudiChildEnabled() {
     unsigned enabled=0;
@@ -552,8 +573,8 @@ static void yudiChildSample(unsigned n) {
 template<unsigned N>
 static bool yudiDisplayChanged(unsigned group,const unsigned (&now)[N]) {
     static_assert(N<=12,"display state key");
-    static unsigned old[7][12];
-    static bool seen[7];
+    static unsigned old[8][12];
+    static bool seen[8];
     bool changed=!seen[group];
     for(unsigned i=0;i<N;++i) {
         if(old[group][i]!=now[i])changed=true;
@@ -563,6 +584,15 @@ static bool yudiDisplayChanged(unsigned group,const unsigned (&now)[N]) {
     return changed;
 }
 static void yudiDisplaySample(unsigned n) {
+    if(!yudiCanPrint())return;
+    yudiDrain();
+    static uint64_t priorPeriod;
+    static unsigned sequence;
+    if(n)sequence=n;else n=++sequence;
+    const uint64_t seconds=probeNowUs()/1000000ULL;
+    const uint64_t period=seconds/30;
+    const bool periodic=period!=priorPeriod;
+    priorPeriod=period;
     bool changed=false;
     const unsigned provider=__atomic_load_n(&yudiProvider,__ATOMIC_ACQUIRE);
     IOService *display=__atomic_load_n(&yudiReady,__ATOMIC_ACQUIRE)?activeLegacyDisplay:nullptr;
@@ -604,9 +634,26 @@ static void yudiDisplaySample(unsigned n) {
     if(withChild) {
         const unsigned childState[]={__atomic_load_n(&yudiChildState,__ATOMIC_ACQUIRE),
             __atomic_load_n(&yudiChildLoad,__ATOMIC_RELAXED)};
+        if((childState[0]&0x101u)==0x100u)
+            __atomic_fetch_or(&yudiErrMask,0x80u,__ATOMIC_RELEASE);
         if(yudiDisplayChanged(6,childState))changed=true;
     }
-    if(!changed)return;
+    const unsigned errs=__atomic_load_n(&yudiErrMask,__ATOMIC_ACQUIRE);
+    unsigned hist[8],codes[7];
+    hist[0]=__atomic_load_n(&yudiGpuHistory[0],__ATOMIC_ACQUIRE);
+    for(unsigned i=1;i<8;++i)hist[i]=__atomic_load_n(&yudiGpuHistory[i],__ATOMIC_RELAXED);
+    for(unsigned i=0;i<7;++i)codes[i]=__atomic_load_n(&yudiLastError[i],__ATOMIC_RELAXED);
+    const unsigned mask=errs|(hist[0]<<8);
+    const unsigned history[]={mask,codes[0],codes[1],codes[2],codes[4],codes[5],codes[6],
+        hist[1],hist[2],hist[5],hist[6],hist[7]};
+    if(yudiDisplayChanged(7,history))changed=true;
+    if(!changed && !periodic)return;
+    IOLog("[YHUD %u] up=%llus git=@YUDI_COMMIT@ seen_err=%u mask=%x max_try=%u\n",
+        n,(unsigned long long)seconds,(unsigned)(mask!=0),mask,native_legacy_prepare_max_attempts);
+    IOLog("[YERR %u] client=%x reject=%x xfer=%x fallback=%x prep=%x pm=%x\n",
+        n,codes[0],codes[1],codes[2],codes[4],codes[5],codes[6]);
+    IOLog("[YGPU %u] stage=%u reg=%u x=%u c=%u seen_m=%x api=%x fsr=%x\n",
+        n,hist[5],hist[6],hist[3],hist[4],hist[1],hist[2],hist[7]);
 #if __has_feature(ptrauth_calls)
     IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=NA\n",n,stage,pm,reg,client,status);
 #else
@@ -626,7 +673,7 @@ static void yudiDisplaySample(unsigned n) {
 ''' + anchor + '\n    const unsigned yMode=yudiDisplayMode();')
     anchor = '        IOSleep(10000);\n        IOService *root = IOService::getServiceRoot();'
     src = replace_once(src, anchor, '''        IOSleep(10000);
-        if(yMode && round<=18)yudiDisplaySample(round);
+        if(yMode && (round<=18 || (yMode==2 && yudiChildEnabled())))yudiDisplaySample(round);
         IOService *root = IOService::getServiceRoot();''')
     # Never restart the recursive busy walk. Keep the first 18 polls.
     src = replace_once(src, '        if (!busy && round > 3) break;', '''        if (!busy && round > 3) {
@@ -636,15 +683,14 @@ static void yudiDisplaySample(unsigned n) {
             }
             break;
         }''')
-    # Bounded late status for unattended tests. Direct children only, no recursive walk.
+    # Continue on the same reporter after the busy walk. No new threads or recursive walks.
     tail = '    thread_terminate(current_thread());'
     start = src.index('void busyReport(void *, wait_result_t) {')
     end = src.index(tail, start)
     src = src[:end] + r'''    if(yMode==2 && yudiChildEnabled()) {
-        for(unsigned n=1;n<=360 && !native_legacy_swap_accepted_count;++n) {
-            IOSleep(20000);
-            if(native_legacy_swap_accepted_count)break;
-            yudiDisplaySample(18+n);
+        for(;;) {
+            IOSleep(10000);
+            yudiDisplaySample(0);
         }
     }
 ''' + src[end:]
@@ -669,22 +715,62 @@ static void yudiDisplaySample(unsigned n) {
     # Silence on identical status. A failure and recovery within one poll
     # remain visible. Do not change any return value or console ownership.
     anchor = 'static IOService *pendingLegacyDisplay;'
-    src = replace_once(src, anchor, r'''static unsigned yudiEventEnabled;
-static void yudiEvent(unsigned which,const char *label,unsigned code,bool failed) {
-    static uint64_t seen[5];
-    if(!__atomic_load_n(&yudiEventEnabled,__ATOMIC_RELAXED) || which>=5)return;
+    src = replace_once(src, anchor, r'''static unsigned yudiEventEnabled, yudiErrMask, yudiLastError[7];
+static_assert(__atomic_always_lock_free(8,nullptr),"64-bit diagnostics must not need locks");
+static uint64_t yudiEvents[128];
+static unsigned yudiWrite;
+extern "C" int get_preemption_level(void);
+// Producers only touch fixed memory. No console calls, waits or allocations.
+static void yudiEvent(unsigned which,const char *,unsigned code,bool failed) {
+    static uint64_t seen[7];
+    if(!__atomic_load_n(&yudiEventEnabled,__ATOMIC_RELAXED) || which>=7)return;
+    if(failed) {
+        __atomic_store_n(&yudiLastError[which],code,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&yudiErrMask,1u<<which,__ATOMIC_RELEASE);
+    }
     const uint64_t value=(1ULL<<33)|((uint64_t)failed<<32)|code;
-    if(__atomic_exchange_n(&seen[which],value,__ATOMIC_RELAXED)!=value)
-        IOLog("[YEV] %s failed=%u code=%x\n",label,(unsigned)failed,code);
+    if(__atomic_exchange_n(&seen[which],value,__ATOMIC_RELAXED)==value)return;
+    const unsigned seq=__atomic_fetch_add(&yudiWrite,1u,__ATOMIC_RELAXED);
+    const uint64_t entry=((uint64_t)(seq&0xffffffu)<<40)|(1ULL<<39)|((uint64_t)which<<33)|((uint64_t)failed<<32)|code;
+    __atomic_store_n(&yudiEvents[seq&127],entry,__ATOMIC_RELEASE);
+}
+// Single consumer, invoked only by the late reporter, after its initial sleep.
+static bool yudiCanPrint() {
+    if(ml_at_interrupt_context() || !ml_get_interrupts_enabled() || get_preemption_level()!=0)return false;
+    PE_Video video={};
+    return !PE_current_console(&video) && video.v_baseAddr && video.v_width && video.v_height && video.v_depth==32;
+}
+static void yudiDrain() {
+    static unsigned next;
+    const unsigned end=__atomic_load_n(&yudiWrite,__ATOMIC_ACQUIRE);
+    if(end-next>128) {
+        IOLog("[YEV] overflow=%u\n",end-next-128);
+        next=end-128;
+    }
+    while(next!=end) {
+        const uint64_t word=__atomic_load_n(&yudiEvents[next&127],__ATOMIC_ACQUIRE);
+        if(!(word&(1ULL<<39)) || (word>>40)!=(next&0xffffffu))break;
+        const unsigned tag=(unsigned)(word>>33)&7u;
+        const char *label=tag==0?"client":tag==1?"validate":tag==2?"transfer":
+            tag==3?"retire":tag==4?"fallback":tag==5?"prepare":"power";
+        IOLog("[YEV] %s failed=%u code=%x\n",label,(unsigned)(word>>32)&1u,(unsigned)word);
+        ++next;
+    }
 }
 ''' + anchor)
     for site, call in [
+        ('native_legacy_prepare_reason=1;', '5,"prepare",1,true'),
+        ('native_legacy_prepare_reason=2;', '5,"prepare",2,true'),
+        ('native_legacy_prepare_reason=3;', '5,"prepare",3,true'),
+        ('native_legacy_pm_status=status;', '6,"power",(unsigned)status,status!=0'),
         ('native_legacy_client_status=status;', '0,"client",(unsigned)status,status!=0'),
         ('native_legacy_swap_validation_reason=reason;', '1,"validate",reason,!accepted'),
         ('native_legacy_transfer_status=status;', '2,"transfer",(unsigned)status,status!=0'),
         ('native_legacy_retirement_calls=native_legacy_retirement_calls+1;', '3,"retire",0,false'),
         ('native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;', '4,"fallback",(unsigned)status,true')]:
         src = replace_once(src, site, site + '\n    yudiEvent(' + call + ');')
+    site = 'if (boot_progress_prepare_scanout()) {'
+    src = replace_once(src, site, site + '\n            yudiEvent(5,"prepare",0,false);')
     site = 'const unsigned yMode=yudiDisplayMode();\n                    unsigned typeResult'
     src = replace_once(src, site, '''const unsigned yMode=yudiDisplayMode();
                     __atomic_store_n(&yudiEventEnabled,(unsigned)(yMode!=0),__ATOMIC_RELAXED);
@@ -723,7 +809,21 @@ probe_txt = probe_txt.replace(
     'if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);',
     'if(dtAttached && displayTreeParent)nub->detachFromParent(displayTreeParent,gIODTPlane);'
 )
-probe_src.write_text(yudi_display_diagnostics(probe_txt))
+def yudi_revision():
+    # The workflow checks out yudi-port-lab alongside UniXNU. Some build
+    # environments do not forward the runner's GITHUB_SHA.
+    sha = os.environ.get('GITHUB_SHA', '')
+    if not sha:
+        for folder in ROOT.parents:
+            repo = folder / 'yudi-port-lab'
+            if (repo / '.git').exists():
+                sha = run(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+                break
+    if len(sha)==40 and all(c in '0123456789abcdef' for c in sha):
+        return sha[:8]
+    return 'local'
+
+probe_src.write_text(yudi_display_diagnostics(probe_txt).replace('@YUDI_COMMIT@',yudi_revision()))
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
