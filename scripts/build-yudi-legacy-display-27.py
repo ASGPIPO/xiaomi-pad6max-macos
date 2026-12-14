@@ -1105,6 +1105,9 @@ dwc_repls = [
      '    stage(9);\n    IOLog("[YUDI-USB] bringUp OK id=0x%x smmu=0x%x rep=0x%x\\n", id, native_usb_stats[7], native_usb_stats[8]);\n    return true;'),
     ('void followOrientation() {',
      'void followOrientation() { return;'),
+    # yudi maps no TCSR window (the SM8550 TCSR writes were dropped from clocksAndResets), so drop the now-unused Region.
+    ('Region gGcc, gScratch, gPhy, gTcsrMap;',
+     'Region gGcc, gScratch, gPhy;'),
 ]
 for old, new in dwc_repls:
     require(old in dwc_txt, f'QcomDwc3.cpp missing: {old[:80]}')
