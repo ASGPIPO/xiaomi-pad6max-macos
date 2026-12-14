@@ -227,6 +227,8 @@ jobs:
                "constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b290000, 0x03d00000, 0x03d9e000};"),
               ("constexpr uint64_t kZapPhys = 0x9b09a000, kZapBytes = 0x2000;",
                "constexpr uint64_t kZapPhys = 0x8b91a000, kZapBytes = 0x2000;"),
+              ("r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, hi - lo);",
+               "r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, (hi - lo + 0xfff) & ~0xfffull);"),
               ("gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202);",
                "gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020000);"),
               ("gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 3 * 0x100000 - 1);",

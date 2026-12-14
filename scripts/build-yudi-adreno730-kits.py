@@ -24,6 +24,11 @@ FW_PINS = {
         'sha256': '4f8b288f340ff5b4881bed8dfea90bb4a1b967556ca2df6d07f4ed4e4a28d071',
         'url': 'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/a730_sqe.fw',
     },
+    'qcom/sm8475/Xiaomi/yudi/a730_zap.mbn': {
+        'bytes': 11608,
+        'sha256': '96d42f2177664daed1383a678e7689f12a15e3bbf2e89012c433b93654134e62',
+        'url': 'https://raw.githubusercontent.com/sm8450-mainline/firmware-xiaomi-yudi/main/usr/lib/firmware/qcom/sm8475/Xiaomi/yudi/a730_zap.mbn',
+    },
 }
 
 fw_dir = ROOT / '.cache/firmware/yudi-gpu'
@@ -235,19 +240,16 @@ for source in sources:
         sys.exit(str(source) + ':\n' + result.stderr[-2500:])
     objects.append(obj)
 
-# 4. Embed A730 GMU and SQE firmware as strong definitions (empty zap symbol for gpu-zap=0)
+# 4. Embed A730 GMU, SQE, and Xiaomi yudi OEM-signed ZAP firmware as strong definitions
 assembly = ['.section __DATA_CONST,__const']
 for label, key in [('_native_adreno_firmware_image', 'qcom/gmu_gen70000.bin'),
-                   ('_native_adreno_sqe_firmware_image', 'qcom/a730_sqe.fw')]:
+                   ('_native_adreno_sqe_firmware_image', 'qcom/a730_sqe.fw'),
+                   ('_native_adreno_zap_image', 'qcom/sm8475/Xiaomi/yudi/a730_zap.mbn')]:
     path = fw_dir / key
     assembly += [
         '.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
         '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label,
     ]
-assembly += [
-    '.p2align 3', '.globl _native_adreno_zap_image', '_native_adreno_zap_image:', '.byte 0',
-    '.p2align 3', '.globl _native_adreno_zap_image_size', '_native_adreno_zap_image_size:', '.quad 0',
-]
 (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', out / 'firmware.S',
                 '-o', out / 'firmware.o'], check=True)
