@@ -570,6 +570,8 @@ static void yudiChildSample(unsigned n) {
 }
 // Called by the one busyReport thread only. Sample as before but exclude
 // round numbers, increasing totals and the WS scan index from the key.
+// The probe is inside an extern "C" block. Templates require C++ linkage.
+extern "C++" {
 template<unsigned N>
 static bool yudiDisplayChanged(unsigned group,const unsigned (&now)[N]) {
     static_assert(N<=12,"display state key");
@@ -583,6 +585,7 @@ static bool yudiDisplayChanged(unsigned group,const unsigned (&now)[N]) {
     seen[group]=true;
     return changed;
 }
+} // extern "C++"
 static void yudiDisplaySample(unsigned n) {
     if(!yudiCanPrint())return;
     yudiDrain();
