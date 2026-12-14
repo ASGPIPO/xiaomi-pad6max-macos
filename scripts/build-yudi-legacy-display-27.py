@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 
-from kernel_target import ARCH, IOS_VERSION, TRIPLE
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
@@ -218,10 +218,91 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
+r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+
+
+def compile_cpp(src, dst, extra=()):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
+
+
+def yudi_display_child(src):
+    """Try a concrete EDID carrier only for ydisp=2 ydc=1 on this target."""
+    def edit(old, new):
+        nonlocal src
+        if src.count(old) != 1 or new in src:
+            raise ValueError('Unexpected NativeLegacyDisplay worker: ' + old[:60])
+        src = src.replace(old, new, 1)
+
+    edit('class NativeLegacyDisplay;', '''extern "C" { unsigned yudiChildState, yudiChildLoad; }
+class NativeLegacyDisplay;''')
+    anchor = '        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");'
+    edit(anchor, '''        unsigned mode=0,child=0;
+        PE_parse_boot_argn("ydisp",&mode,sizeof(mode));
+        PE_parse_boot_argn("ydc",&child,sizeof(child));
+        const bool watch=mode==2 && child==1;
+        if(watch)__atomic_store_n(&yudiChildState,1u,__ATOMIC_RELEASE);
+''' + anchor)
+    edit('''        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
+        IOService *display=OSDynamicCast(IOService,object);''',
+         '''        const bool allowed=loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError;
+        if(watch) {
+            __atomic_store_n(&yudiChildLoad,(unsigned)loaded,__ATOMIC_RELAXED);
+            __atomic_store_n(&yudiChildState,2u,__ATOMIC_RELEASE);
+        }
+        OSObject *object=allowed?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
+        const bool tried=watch && allowed && !object;
+        if(tried) {
+            __atomic_store_n(&yudiChildState,3u,__ATOMIC_RELEASE);
+            object=OSMetaClass::allocClassWithName("AppleDisplay");
+        }
+        IOService *display=OSDynamicCast(IOService,object);
+        if(watch && display && !object->metaCast("IODisplay"))display=nullptr;''')
+    edit('''        bool attached=false;
+        if(display && edid && display->init()) {''',
+         '''        bool attached=false;
+        const bool valid=edid && edid->getLength()>=12 && edid->getBytesNoCopy();
+        if(watch)__atomic_store_n(&yudiChildState,4u,__ATOMIC_RELEASE);
+        const bool ready=display && valid && display->init();
+        if(ready) {''')
+    edit('            attached=display->attach(self);', '''            if(watch)__atomic_store_n(&yudiChildState,5u,__ATOMIC_RELEASE);
+            attached=display->attach(self);''')
+    anchor = '        IOLog("NativeLegacyDisplay: display object %s'
+    edit(anchor, '''        if(watch) {
+            const unsigned flags=0x100u | ((unsigned)tried<<5) | ((unsigned)(object!=nullptr)<<4) |
+                ((unsigned)(display!=nullptr)<<3) | ((unsigned)valid<<2) | ((unsigned)ready<<1) | (unsigned)attached;
+            __atomic_store_n(&yudiChildState,flags,__ATOMIC_RELEASE);
+        }
+''' + anchor)
+    return src
+
+
+# Keep the input tree unchanged. Use the same recipe and arm64e audit for
+# the generated unit, including the source basename used by llvm-objcopy.
+native_input = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+native_src = OUT / native_input.name
+native_src.write_text(yudi_display_child(native_input.read_text()))
 obj = OUT / 'NativeLegacyDisplay.o'
+compile_cpp(native_src, obj, ['-iquote', str(native_input.parent), '-I', str(OUT)])
 raw = obj.read_bytes()
+check_object(raw, 'NativeLegacyDisplay')
 symbols = object_symbols(raw)
 compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots))
 require(all(compiled), f'Exact owned {len(slots)}-entry vtable')
@@ -263,30 +344,6 @@ late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
 # 2. Compile LegacyDisplayProbe, LegacyDisplaySupport27, KeyStoreProbe, NativeKeyStoreEvents, NativeGOPPresenter
-r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r['arguments'], 0
-    while i < len(args):
-        value = args[i]
-        if value == r['file']:
-            cmd.append(str(src))
-        elif value == '-o':
-            cmd += ['-o', str(dst)]
-            i += 1
-        elif value in ('-MF', '-MT', '-MJ'):
-            i += 1
-        elif value == '-Xclang' and args[i + 1].startswith('-W'):
-            i += 1
-        elif not value.startswith('-W'):
-            cmd.append(value)
-        i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
-
-
 KITS = ROOT / 'kits/sheng'
 
 
@@ -329,6 +386,100 @@ static unsigned yudiWsEnabled;
     __atomic_store_n(&yudiWsEnabled, wsEnabled, __ATOMIC_RELAXED);
 ''' + anchor + '''
     if (wsEnabled) __atomic_store_n(&yudiWsSnapshot[3], gExecListener != nullptr, __ATOMIC_RELAXED);''')
+    # The GPU console line is injected by the workflow before this builder runs.
+    start = 'void setRow(unsigned slot, const char *text) {\n'
+    log = r'    IOLog("[YUDI-GPU r%u] %s\n", slot, text);'
+    replace(start + log, r'''// The workflow adds an IOLog to setRow. Filter that copy only: keep the
+// original rows, the capture buffer and all GPU observations up to date.
+static unsigned yudiField(const char *s, char key, unsigned skip=0) {
+    while(*s) {
+        if(*s++!=' ' || *s!=key)continue;
+        ++s;
+        if(skip) {
+            while(*s && *s!=' ' && *s!='/')++s;
+            if(*s!='/')return 0;
+            ++s;
+        }
+        unsigned v=0;
+        for(;*s;++s) {
+            if(*s>='0' && *s<='9')v=v*16+unsigned(*s-'0');
+            else if(*s>='a' && *s<='f')v=v*16+unsigned(*s-'a'+10);
+            else break;
+        }
+        return v;
+    }
+    return 0;
+}
+static bool yudiGpuChanged(unsigned slot,const char *text) {
+    // Different row families can share a framebuffer slot. Keep separate
+    // histories so that multiplexing does not look like a state transition.
+    static uint64_t last[16];
+    static unsigned result[64];
+    bool resultChanged=false;
+    if(slot>=8 || !text || !*text)return false;
+    unsigned family=slot;
+    uint64_t h=14695981039346656037ULL;
+    auto add=[&](unsigned x){h=(h^x)*1099511628211ULL;};
+    auto prefix=[&](const char *stop) {
+        for(const char *p=text;*p;++p) {
+            if(stop && p[0]==stop[0] && p[1]==stop[1])break;
+            add((unsigned char)*p);
+        }
+    };
+    if(slot==2 && !strncmp(text,"Q br ",5)) {
+        family=8; add(1); // PCs and packet headers move on every iteration
+    } else if(slot==2 && text[0]=='C' && text[1]>='0' && text[1]<='9') {
+        family=9; add(yudiField(text,'m')!=0);
+    } else if(slot==3 && text[0]=='S' && text[1]!=' ') {
+        family=10;
+        // STATUS3 bit 24, interrupt, protection and fault words.
+        unsigned slashes=0, status3=0;
+        for(const char *p=text;*p && *p!=' ';++p) {
+            if(*p=='/')++slashes;
+            else if(slashes==2)status3=status3*16+unsigned(*p<='9'?*p-'0':*p-'a'+10);
+        }
+        add(status3 & (1u<<24));add(yudiField(text,'I'));add(yudiField(text,'P'));
+        add(yudiField(text,'P',1));add(yudiField(text,'f'));
+    } else if(slot==3 && !strncmp(text,"L e",3)) {
+        family=11; add(yudiField(text,'e')!=0);add(yudiField(text,'b')!=0);
+        add(yudiField(text,'B')!=0);
+    } else if(slot==4 && text[0]=='H' && text[1]>='0' && text[1]<='9') {
+        family=12;
+        const char *p=text;
+        while(*p && *p!=' ')++p;
+        bool idle=false;
+        for(const char *q=p;*q;++q)if(q[0]==' ' && q[1]=='I')idle=true;
+        add(!*p || p[1]!='R'?0u:idle?1u:2u); // GX off, drained, work outstanding
+        add(yudiField(text,'F')); add(yudiField(text,'s')); add(yudiField(text,'G'));
+        add(yudiField(text,'u')!=0);
+    } else if(slot==5 && !strncmp(text,"S ",2)) {
+        family=13;
+        prefix(" x"); // opener, type, MACF result
+        add(yudiField(text,'x')!=0);add(yudiField(text,'c')!=0);
+        const unsigned selector=yudiField(text,'l');
+        const unsigned code=yudiField(text,'l',1);
+        // Track errors per selector. Switching methods alone is routine.
+        if(selector<64)resultChanged=__atomic_exchange_n(&result[selector],code,__ATOMIC_RELAXED)!=code;
+        else add(code);
+        add(yudiField(text,'u')!=0);
+    } else if(slot==6 && !strncmp(text,"M a",3)) {
+        family=14; prefix(" o");add(yudiField(text,'o')!=0);
+        add(yudiField(text,'o',1)!=0);add(yudiField(text,'n')!=0);
+        // Ignore the changing process count and the daemon's observation count.
+        for(const char *p=text;*p;++p)if(*p==' ' && p[1]=='d' && p[2] && p[3]) {
+            add((unsigned char)p[2]);add((unsigned char)p[3]);break;
+        }
+    } else if(slot==7 && text[0]=='K' && text[1]>='0' && text[1]<='9') {
+        family=15;
+        const char *p=text;while(*p && *p!=' ')++p;
+        while(*p)add((unsigned char)*p++);
+    } else prefix(nullptr);
+    if(!h)h=1;
+    return __atomic_exchange_n(&last[family],h,__ATOMIC_RELAXED)!=h || resultChanged;
+}
+
+
+''' + start + '    if(yudiGpuChanged(slot,text))' + log.lstrip())
     return src
 
 
@@ -350,6 +501,12 @@ def yudi_display_diagnostics(src):
     anchor = 'static IOReturn wrappedExternal('
     src = replace_once(src, anchor, r'''static unsigned yudiS6Calls, yudiS6Failures, yudiS6Last;
 extern "C" unsigned yudiWsSnapshot[4];
+extern "C" unsigned yudiChildState, yudiChildLoad;
+static bool yudiChildEnabled() {
+    unsigned enabled=0;
+    PE_parse_boot_argn("ydc",&enabled,sizeof(enabled));
+    return enabled==1;
+}
 static unsigned yudiReady, yudiProvider;
 static unsigned yudiDisplayMode() {
     unsigned mode=0;
@@ -380,53 +537,98 @@ static unsigned yudiDisplayChild(IOService *display) {
     it->release();
     return state;
 }
-static void yudiDiscoverySample(unsigned n) {
+static void yudiChildSample(unsigned n) {
+    const unsigned state=__atomic_load_n(&yudiChildState,__ATOMIC_ACQUIRE);
+    const unsigned load=__atomic_load_n(&yudiChildLoad,__ATOMIC_RELAXED);
+    if(!(state&0x100u)) {
+        IOLog("[YCHILD %u] pending=%u\n",n,state);
+        return;
+    }
+    IOLog("[YCHILD %u] state=%x load=%x try=%u obj=%u isa=%u edid=%u init=%u link=%u\n",
+        n,state,load,(state>>5)&1u,(state>>4)&1u,(state>>3)&1u,(state>>2)&1u,(state>>1)&1u,state&1u);
+}
+// Called by the one busyReport thread only. Sample as before but exclude
+// round numbers, increasing totals and the WS scan index from the key.
+template<unsigned N>
+static bool yudiDisplayChanged(unsigned group,const unsigned (&now)[N]) {
+    static_assert(N<=12,"display state key");
+    static unsigned old[7][12];
+    static bool seen[7];
+    bool changed=!seen[group];
+    for(unsigned i=0;i<N;++i) {
+        if(old[group][i]!=now[i])changed=true;
+        old[group][i]=now[i];
+    }
+    seen[group]=true;
+    return changed;
+}
+static void yudiDisplaySample(unsigned n) {
+    bool changed=false;
     const unsigned provider=__atomic_load_n(&yudiProvider,__ATOMIC_ACQUIRE);
     IOService *display=__atomic_load_n(&yudiReady,__ATOMIC_ACQUIRE)?activeLegacyDisplay:nullptr;
     const unsigned scans=__atomic_load_n(&yudiWsSnapshot[0],__ATOMIC_ACQUIRE);
-    IOLog("[YDISP %u] mode=%u dt=%u set=%u type=%u parent=%u power=%u/%x\n",
-        n,yudiDisplayMode(),provider?(provider>>4)&1u:9u,provider?(provider>>1)&3u:9u,
-        provider?provider&1u:9u,native_legacy_parent_match,native_legacy_pm_ordinal,(unsigned)native_legacy_pm_status);
-    IOLog("[YDISP %u] attr=%u timing=%u edid=%u child=%u matched=%u\n",n,
-        display?(unsigned)(display->getProperty("DisplayAttributes")!=nullptr):9u,
+    const unsigned p[]={yudiDisplayMode(),provider?(provider>>4)&1u:9u,provider?(provider>>1)&3u:9u,
+        provider?provider&1u:9u,native_legacy_parent_match,native_legacy_pm_ordinal,(unsigned)native_legacy_pm_status};
+    if(yudiDisplayChanged(3,p))changed=true;
+    const unsigned a[]={display?(unsigned)(display->getProperty("DisplayAttributes")!=nullptr):9u,
         display?(unsigned)(display->getProperty("TimingElements")!=nullptr):9u,
         display?(unsigned)(display->getProperty("NativeDisplayEDID")!=nullptr):9u,
-        yudiDisplayChild(display),display?(unsigned)((display->getState()&kIOServiceMatchedState)!=0):9u);
-    IOLog("[YDISP %u] ws=%u scans=%u exec=%u listener=%u\n",n,
-        scans?__atomic_load_n(&yudiWsSnapshot[1],__ATOMIC_RELAXED):9u,scans,
-        __atomic_load_n(&yudiWsSnapshot[2],__ATOMIC_RELAXED),
-        __atomic_load_n(&yudiWsSnapshot[3],__ATOMIC_RELAXED));
-}
-// Approximate samples. Counts can change between reads.
-static void yudiDisplaySample(unsigned n) {
+        yudiDisplayChild(display),display?(unsigned)((display->getState()&kIOServiceMatchedState)!=0):9u};
+    if(yudiDisplayChanged(4,a))changed=true;
+    const unsigned w[]={scans?__atomic_load_n(&yudiWsSnapshot[1],__ATOMIC_RELAXED):9u,
+        __atomic_load_n(&yudiWsSnapshot[2],__ATOMIC_RELAXED),__atomic_load_n(&yudiWsSnapshot[3],__ATOMIC_RELAXED)};
+    if(yudiDisplayChanged(5,w))changed=true;
+    const unsigned stage=native_legacy_stage, pm=native_legacy_pm_stage, reg=native_legacy_registration_calls;
+    const unsigned client=native_legacy_client_calls, status=(unsigned)native_legacy_client_status;
 #if __has_feature(ptrauth_calls)
-    // interpose() skips signed vtables. There is no selector telemetry here.
-    IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=NA\n",
-        n,native_legacy_stage,native_legacy_pm_stage,native_legacy_registration_calls,
-        native_legacy_client_calls,(unsigned)native_legacy_client_status);
+    const unsigned c[]={stage,pm,reg,client!=0,status};
+    if(yudiDisplayChanged(0,c))changed=true;
+#else
+    const unsigned calls=__atomic_load_n(&yudiS6Calls,__ATOMIC_RELAXED);
+    const unsigned failures=__atomic_load_n(&yudiS6Failures,__ATOMIC_RELAXED);
+    const unsigned last=__atomic_load_n(&yudiS6Last,__ATOMIC_RELAXED);
+    const unsigned c[]={stage,pm,reg,client!=0,status,calls!=0,failures!=0,last};
+    if(yudiDisplayChanged(0,c))changed=true;
+#endif
+    const unsigned val=native_legacy_swap_validation_calls, ok=native_legacy_swap_accepted_count;
+    const unsigned no=native_legacy_swap_rejected_count;
+    const unsigned v[]={val!=0,ok!=0,no,native_legacy_rej_reason,native_legacy_rej_size[0],
+        native_legacy_rej_size[1],native_legacy_swap_validation_reason};
+    if(yudiDisplayChanged(1,v))changed=true;
+    const unsigned prep=native_legacy_prepare_calls,xfer=native_legacy_transfer_calls;
+    const unsigned retire=native_legacy_retirement_calls, fallback=native_legacy_gpu_fallbacks;
+    const unsigned t[]={prep!=0,native_legacy_prepare_reason,xfer!=0,(unsigned)native_legacy_transfer_status,
+        retire!=0,fallback};
+    if(yudiDisplayChanged(2,t))changed=true;
+    const bool withChild=p[0]==2 && yudiChildEnabled();
+    if(withChild) {
+        const unsigned childState[]={__atomic_load_n(&yudiChildState,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&yudiChildLoad,__ATOMIC_RELAXED)};
+        if(yudiDisplayChanged(6,childState))changed=true;
+    }
+    if(!changed)return;
+#if __has_feature(ptrauth_calls)
+    IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=NA\n",n,stage,pm,reg,client,status);
 #else
     IOLog("[YDISP %u] stage=%u pm=%u reg=%u client=%u/%x s6=%u/%u/%x\n",
-        n,native_legacy_stage,native_legacy_pm_stage,native_legacy_registration_calls,
-        native_legacy_client_calls,(unsigned)native_legacy_client_status,
-        __atomic_load_n(&yudiS6Calls,__ATOMIC_RELAXED),
-        __atomic_load_n(&yudiS6Failures,__ATOMIC_RELAXED),
-        __atomic_load_n(&yudiS6Last,__ATOMIC_RELAXED));
+            n,stage,pm,reg,client,status,calls,failures,last);
 #endif
     IOLog("[YDISP %u] val=%u ok=%u no=%u why=%u size=%ux%u last=%u\n",
-        n,native_legacy_swap_validation_calls,native_legacy_swap_accepted_count,
-        native_legacy_swap_rejected_count,native_legacy_rej_reason,
-        native_legacy_rej_size[0],native_legacy_rej_size[1],native_legacy_swap_validation_reason);
+            n,val,ok,no,v[3],v[4],v[5],v[6]);
     IOLog("[YDISP %u] prep=%u/%u xfer=%u/%x retire=%u fallback=%u\n",
-        n,native_legacy_prepare_calls,native_legacy_prepare_reason,native_legacy_transfer_calls,
-        (unsigned)native_legacy_transfer_status,native_legacy_retirement_calls,native_legacy_gpu_fallbacks);
-    yudiDiscoverySample(n);
+            n,prep,t[1],xfer,t[3],retire,fallback);
+    IOLog("[YDISP %u] mode=%u dt=%u set=%u type=%u parent=%u power=%u/%x\n",
+            n,p[0],p[1],p[2],p[3],p[4],p[5],p[6]);
+    IOLog("[YDISP %u] attr=%u timing=%u edid=%u child=%u matched=%u\n",n,a[0],a[1],a[2],a[3],a[4]);
+    IOLog("[YDISP %u] ws=%u scans=%u exec=%u listener=%u\n",n,w[0],scans,w[1],w[2]);
+    if(withChild)yudiChildSample(n);
 }
 ''' + anchor + '\n    const unsigned yMode=yudiDisplayMode();')
     anchor = '        IOSleep(10000);\n        IOService *root = IOService::getServiceRoot();'
     src = replace_once(src, anchor, '''        IOSleep(10000);
         if(yMode && round<=18)yudiDisplaySample(round);
         IOService *root = IOService::getServiceRoot();''')
-    # Never restart the recursive busy walk. Keep the 18-sample limit.
+    # Never restart the recursive busy walk. Keep the first 18 polls.
     src = replace_once(src, '        if (!busy && round > 3) break;', '''        if (!busy && round > 3) {
             if(yMode)for(unsigned more=round+1;more<=18;++more) {
                 IOSleep(10000);
@@ -434,10 +636,22 @@ static void yudiDisplaySample(unsigned n) {
             }
             break;
         }''')
+    # Bounded late status for unattended tests. Direct children only, no recursive walk.
+    tail = '    thread_terminate(current_thread());'
+    start = src.index('void busyReport(void *, wait_result_t) {')
+    end = src.index(tail, start)
+    src = src[:end] + r'''    if(yMode==2 && yudiChildEnabled()) {
+        for(unsigned n=1;n<=360 && !native_legacy_swap_accepted_count;++n) {
+            IOSleep(20000);
+            if(native_legacy_swap_accepted_count)break;
+            yudiDisplaySample(18+n);
+        }
+    }
+''' + src[end:]
     # Optional independent test: advertise the real display type while leaving
     # the DT plane detached. Mode 1 observes the original behaviour unchanged.
     anchor = 'if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);'
-    return replace_once(src, anchor, r'''const unsigned yMode=yudiDisplayMode();
+    src = replace_once(src, anchor, r'''const unsigned yMode=yudiDisplayMode();
                     unsigned typeResult=2; // 2: no set attempted, 0: failed, 1: succeeded
                     if(yMode==2 && noDtAttach && data) {
                         const bool ok=nub->setProperty("device_type",data);
@@ -451,6 +665,31 @@ static void yudiDisplaySample(unsigned n) {
                         IOLog("[YDISP] mode=%u dt-real=%u type=%u\n",yMode,(unsigned)dtAttached,hasType);
                     }
                     if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);''')
+    # Report changes at the callbacks as well as sampling the aggregate.
+    # Silence on identical status. A failure and recovery within one poll
+    # remain visible. Do not change any return value or console ownership.
+    anchor = 'static IOService *pendingLegacyDisplay;'
+    src = replace_once(src, anchor, r'''static unsigned yudiEventEnabled;
+static void yudiEvent(unsigned which,const char *label,unsigned code,bool failed) {
+    static uint64_t seen[5];
+    if(!__atomic_load_n(&yudiEventEnabled,__ATOMIC_RELAXED) || which>=5)return;
+    const uint64_t value=(1ULL<<33)|((uint64_t)failed<<32)|code;
+    if(__atomic_exchange_n(&seen[which],value,__ATOMIC_RELAXED)!=value)
+        IOLog("[YEV] %s failed=%u code=%x\n",label,(unsigned)failed,code);
+}
+''' + anchor)
+    for site, call in [
+        ('native_legacy_client_status=status;', '0,"client",(unsigned)status,status!=0'),
+        ('native_legacy_swap_validation_reason=reason;', '1,"validate",reason,!accepted'),
+        ('native_legacy_transfer_status=status;', '2,"transfer",(unsigned)status,status!=0'),
+        ('native_legacy_retirement_calls=native_legacy_retirement_calls+1;', '3,"retire",0,false'),
+        ('native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;', '4,"fallback",(unsigned)status,true')]:
+        src = replace_once(src, site, site + '\n    yudiEvent(' + call + ');')
+    site = 'const unsigned yMode=yudiDisplayMode();\n                    unsigned typeResult'
+    src = replace_once(src, site, '''const unsigned yMode=yudiDisplayMode();
+                    __atomic_store_n(&yudiEventEnabled,(unsigned)(yMode!=0),__ATOMIC_RELAXED);
+                    unsigned typeResult''')
+    return src
 
 
 # Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
@@ -711,6 +950,7 @@ sources = [
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources if p.is_file()},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+    generated_native_display_sha256=sha(native_src),
     generated_display_probe_sha256=sha(probe_src),
     generated_gpu_probe_sha256=sha(gpu_src),
     kernelcache_sha256=abi['kernelcache_sha256'],
