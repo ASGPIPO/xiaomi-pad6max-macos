@@ -490,6 +490,9 @@ jobs:
           assert gmu_files, "ShengGmu.c not found"
           for gmu_c in gmu_files:
               gtxt = gmu_c.read_text()
+              if "[YUDI-GMU]" in gtxt:
+                  print(f"Already patched {gmu_c} (from cache)")
+                  continue
               grepls = [
                   ('#include "ShengGmuSource.h"',
                    '#include "ShengGmuSource.h"\nextern void IOLog(const char *format, ...);'),
