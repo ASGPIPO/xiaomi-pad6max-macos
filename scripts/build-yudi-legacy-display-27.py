@@ -290,6 +290,48 @@ def compile_cpp(src, dst, extra=()):
 KITS = ROOT / 'kits/sheng'
 
 
+def yudi_gpu_diagnostics(src):
+    """Extend the existing GPU observer. Publish only four unsigned counters."""
+    def replace(old, new):
+        nonlocal src
+        if src.count(old) != 1:
+            raise ValueError(f'yudi GPU: expected one anchor: {old[:72]}')
+        src = src.replace(old, new, 1)
+
+    if 'yudiWsSnapshot' in src:
+        raise ValueError('yudi GPU: observer already present')
+    anchor = 'namespace {\nunsigned mode() {'
+    replace(anchor, '''extern "C" { unsigned yudiWsSnapshot[4]; }
+static unsigned yudiWsEnabled;
+''' + anchor)
+    replace('int scanProcess(void *proc, void *) {',
+            'int scanProcess(void *proc, void *wsSeen) {')
+    anchor = '    const char *name = proc_name_address(proc);'
+    replace(anchor, anchor + '''
+    if (wsSeen && name && !strcmp(name, "WindowServer")) *static_cast<unsigned *>(wsSeen) = 1;''')
+    replace('    proc_iterate(1 /* PROC_ALLPROCLIST */, scanProcess, nullptr, nullptr, nullptr);',
+            '''    unsigned wsSeen = 0;
+    const bool watchWs = __atomic_load_n(&yudiWsEnabled, __ATOMIC_RELAXED) != 0;
+    proc_iterate(1 /* PROC_ALLPROCLIST */, scanProcess, watchWs ? &wsSeen : nullptr, nullptr, nullptr);
+    // Publish after a nonempty walk. The local proc_iterate declaration
+    // does not document a return-value contract.
+    if (watchWs && gProcTotal) {
+        __atomic_store_n(&yudiWsSnapshot[1], wsSeen, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&yudiWsSnapshot[0], 1u, __ATOMIC_RELEASE);
+    }''')
+    anchor = '        if (!strncmp(name, "adrenoprobed", 12)) gExecDaemon = gExecDaemon + 1;'
+    replace(anchor, '''        if (__atomic_load_n(&yudiWsEnabled, __ATOMIC_RELAXED) && !strcmp(name, "WindowServer"))
+            __atomic_fetch_add(&yudiWsSnapshot[2], 1u, __ATOMIC_RELAXED);
+''' + anchor)
+    anchor = '    if (!gExecListener) gExecListener = kauth_listen_scope("com.apple.kauth.fileop", execObserver, nullptr);'
+    replace(anchor, '''    const unsigned wsMode = bootArg("ydisp", 0);
+    const unsigned wsEnabled = wsMode == 1 || wsMode == 2;
+    __atomic_store_n(&yudiWsEnabled, wsEnabled, __ATOMIC_RELAXED);
+''' + anchor + '''
+    if (wsEnabled) __atomic_store_n(&yudiWsSnapshot[3], gExecListener != nullptr, __ATOMIC_RELAXED);''')
+    return src
+
+
 def yudi_display_diagnostics(src):
     """Instrument the generated yudi probe only. Do not edit the cached feed."""
     def replace_once(text, old, new):
@@ -297,10 +339,18 @@ def yudi_display_diagnostics(src):
             raise ValueError(f'yudi display: expected a single anchor: {old[:72]}')
         return text.replace(old, new, 1)
 
-    # Leave the native swap, completion and console hand-off paths alone. The
-    # existing background reporter reads counters, never client pointers.
+    # Borrow the existing reporter without changing swaps or client lifetimes.
+    # Phase 4 retains its active display for the entire boot. Fail closed on
+    # changes to that ownership contract in the upstream probe.
+    if src.count('activeLegacyDisplay') != 2:
+        raise ValueError('Recheck lifetime of activeLegacyDisplay')
+    anchor = 'activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;'
+    src = replace_once(src, anchor, anchor + '''
+                        __atomic_store_n(&yudiReady,1u,__ATOMIC_RELEASE);''')
     anchor = 'static IOReturn wrappedExternal('
     src = replace_once(src, anchor, r'''static unsigned yudiS6Calls, yudiS6Failures, yudiS6Last;
+extern "C" unsigned yudiWsSnapshot[4];
+static unsigned yudiReady, yudiProvider;
 static unsigned yudiDisplayMode() {
     unsigned mode=0;
     PE_parse_boot_argn("ydisp",&mode,sizeof(mode));
@@ -315,7 +365,39 @@ static unsigned yudiDisplayMode() {
         }
 ''' + anchor)
     anchor = 'void busyReport(void *, wait_result_t) {'
-    src = replace_once(src, anchor, r'''// Approximate samples. Counts can change between reads.
+    src = replace_once(src, anchor, r'''// 9 means the property or child list was not observed. Check only
+// immediate children: IODisplay may be attached asynchronously after start.
+static unsigned yudiDisplayChild(IOService *display) {
+    if(!display)return 9;
+    OSIterator *it=display->getChildIterator(gIOServicePlane);
+    if(!it)return 9;
+    unsigned state=9;
+    for(unsigned i=0;i<16;++i) {
+        OSObject *child=it->getNextObject();
+        if(!child){state=it->isValid()?0u:9u;break;}
+        if(child->metaCast("IODisplay")){state=1;break;}
+    }
+    it->release();
+    return state;
+}
+static void yudiDiscoverySample(unsigned n) {
+    const unsigned provider=__atomic_load_n(&yudiProvider,__ATOMIC_ACQUIRE);
+    IOService *display=__atomic_load_n(&yudiReady,__ATOMIC_ACQUIRE)?activeLegacyDisplay:nullptr;
+    const unsigned scans=__atomic_load_n(&yudiWsSnapshot[0],__ATOMIC_ACQUIRE);
+    IOLog("[YDISP %u] mode=%u dt=%u set=%u type=%u parent=%u power=%u/%x\n",
+        n,yudiDisplayMode(),provider?(provider>>4)&1u:9u,provider?(provider>>1)&3u:9u,
+        provider?provider&1u:9u,native_legacy_parent_match,native_legacy_pm_ordinal,(unsigned)native_legacy_pm_status);
+    IOLog("[YDISP %u] attr=%u timing=%u edid=%u child=%u matched=%u\n",n,
+        display?(unsigned)(display->getProperty("DisplayAttributes")!=nullptr):9u,
+        display?(unsigned)(display->getProperty("TimingElements")!=nullptr):9u,
+        display?(unsigned)(display->getProperty("NativeDisplayEDID")!=nullptr):9u,
+        yudiDisplayChild(display),display?(unsigned)((display->getState()&kIOServiceMatchedState)!=0):9u);
+    IOLog("[YDISP %u] ws=%u scans=%u exec=%u listener=%u\n",n,
+        scans?__atomic_load_n(&yudiWsSnapshot[1],__ATOMIC_RELAXED):9u,scans,
+        __atomic_load_n(&yudiWsSnapshot[2],__ATOMIC_RELAXED),
+        __atomic_load_n(&yudiWsSnapshot[3],__ATOMIC_RELAXED));
+}
+// Approximate samples. Counts can change between reads.
 static void yudiDisplaySample(unsigned n) {
 #if __has_feature(ptrauth_calls)
     // interpose() skips signed vtables. There is no selector telemetry here.
@@ -337,14 +419,14 @@ static void yudiDisplaySample(unsigned n) {
     IOLog("[YDISP %u] prep=%u/%u xfer=%u/%x retire=%u fallback=%u\n",
         n,native_legacy_prepare_calls,native_legacy_prepare_reason,native_legacy_transfer_calls,
         (unsigned)native_legacy_transfer_status,native_legacy_retirement_calls,native_legacy_gpu_fallbacks);
+    yudiDiscoverySample(n);
 }
 ''' + anchor + '\n    const unsigned yMode=yudiDisplayMode();')
     anchor = '        IOSleep(10000);\n        IOService *root = IOService::getServiceRoot();'
     src = replace_once(src, anchor, '''        IOSleep(10000);
         if(yMode && round<=18)yudiDisplaySample(round);
         IOService *root = IOService::getServiceRoot();''')
-    # After the original IOKit loop would stop, sample only the counters.
-    # No extra registry traversal and no new thread. Bounded to 18 observations.
+    # Never restart the recursive busy walk. Keep the 18-sample limit.
     src = replace_once(src, '        if (!busy && round > 3) break;', '''        if (!busy && round > 3) {
             if(yMode)for(unsigned more=round+1;more<=18;++more) {
                 IOSleep(10000);
@@ -356,12 +438,18 @@ static void yudiDisplaySample(unsigned n) {
     # the DT plane detached. Mode 1 observes the original behaviour unchanged.
     anchor = 'if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);'
     return replace_once(src, anchor, r'''const unsigned yMode=yudiDisplayMode();
+                    unsigned typeResult=2; // 2: no set attempted, 0: failed, 1: succeeded
                     if(yMode==2 && noDtAttach && data) {
                         const bool ok=nub->setProperty("device_type",data);
+                        typeResult=(unsigned)ok;
                         IOLog("[YDISP] type-set=%u\n",(unsigned)ok);
                     }
-                    if(yMode)IOLog("[YDISP] mode=%u dt-real=%u type=%u\n",yMode,(unsigned)dtAttached,
-                        (unsigned)(nub->getProperty("device_type")!=nullptr));
+                    if(yMode) {
+                        const unsigned hasType=nub->getProperty("device_type")!=nullptr;
+                        const unsigned snapshot=0x20u|((unsigned)dtAttached<<4)|(typeResult<<1)|hasType;
+                        __atomic_store_n(&yudiProvider,snapshot,__ATOMIC_RELEASE);
+                        IOLog("[YDISP] mode=%u dt-real=%u type=%u\n",yMode,(unsigned)dtAttached,hasType);
+                    }
                     if(noDtAttach){dtAttached=true;} OSSafeReleaseNULL(data);''')
 
 
@@ -592,7 +680,9 @@ GPU_OUT.mkdir(parents=True, exist_ok=True)
 compile_cpp(KITS / 'GpuMemoryPool.cpp', GPU_OUT / 'GpuMemoryPool.o', ())
 gpu_inc = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform')
                 for x in ('-I', str(ROOT / d)))
-compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', gpu_inc)
+gpu_src = GPU_OUT / 'YudiGpuPowerProbe.cpp'
+gpu_src.write_text(yudi_gpu_diagnostics((KITS / 'GpuPowerProbe.cpp').read_text()))
+compile_cpp(gpu_src, GPU_OUT / 'GpuPowerProbe.o', ('-iquote', str(KITS), *gpu_inc))
 print('GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o (SM8475 Adreno 730v3)')
 
 # 4. Archive everything into libNativeLegacyDisplay.late.a
@@ -610,6 +700,7 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
     KITS / 'LegacyDisplayProbe.cpp',
+    KITS / 'GpuPowerProbe.cpp',
     KITS / 'KeyStoreProbe.cpp',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
@@ -621,6 +712,7 @@ sources = [
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources if p.is_file()},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     generated_display_probe_sha256=sha(probe_src),
+    generated_gpu_probe_sha256=sha(gpu_src),
     kernelcache_sha256=abi['kernelcache_sha256'],
     compiled_object_sha256=sha(obj),
     archive_sha256=sha(archive),
