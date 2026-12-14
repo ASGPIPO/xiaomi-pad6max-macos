@@ -332,6 +332,9 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int sheng_thermal_boost_snapshot(void *out) { (void)out; return 0; }\n"
+                  "static volatile uint32_t yudi_apps_smmu_held;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sm8550_apps_smmu_unlock(void) { __atomic_store_n(&yudi_apps_smmu_held, 0u, __ATOMIC_RELEASE); }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\n",
                   encoding="utf-8",
               )
