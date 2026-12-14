@@ -830,7 +830,7 @@ public:
  bool open(IOService *,IOOptionBits options=0,void *arg=nullptr) override;
  void close(IOService *,IOOptionBits options=0) override;
  bool handleOpen(IOService *,IOOptionBits,void *) override;
- bool handleClose(IOService *,IOOptionBits) override;
+ void handleClose(IOService *,IOOptionBits) override;
  bool handleIsOpen(const IOService *) const override;
  bool terminate(IOOptionBits options=0) override;
  bool matchPropertyTable(OSDictionary *,SInt32 *) override;
