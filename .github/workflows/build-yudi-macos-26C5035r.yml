@@ -79,7 +79,13 @@ jobs:
 
       - name: Install macOS kernel build dependencies
         run: |
-          brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd
+          if ! brew install blacktop/tap/ipsw; then
+            V=$(gh api repos/blacktop/ipsw/releases/latest --jq .tag_name | sed 's/^v//')
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v${V}/ipsw_${V}_macOS_arm64.tar.gz" | tar -xz -C /tmp
+            sudo install -m 755 "$(find /tmp -maxdepth 2 -name ipsw -type f | head -n1)" /usr/local/bin/ipsw
+          fi
+          ipsw version
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
