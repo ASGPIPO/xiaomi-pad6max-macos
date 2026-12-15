@@ -839,7 +839,42 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
 }
 
+// wdt-pet=N (diagnostic, default off): the tablet goes black / back to fastboot about 4-5 minutes after boot. This reads and logs the APSS
+// watchdog block of SM8475 (qcom kpss-wdt layout at 0x17c10000: RST 0x04, EN 0x08, STS 0x0c, BARK 0x10, BITE 0x14, 32.768 kHz sleep clock) and
+// pets it (RST=1) every 3 s. N=2 also clears WDT_EN first (disable). Logs "[YUDI-WDT] ..." with IOLog and printf.
+extern "C" int printf(const char *, ...);
+static void wdtThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "yudi-wdt");
+    unsigned mode = 0;
+    PE_parse_boot_argn("wdt-pet", &mode, sizeof(mode));
+    IOSleep(3000);
+    Region w;
+    if (!w.open(0x17c10000u, 0x1000u)) {
+        IOLog("[YUDI-WDT] map failed\n");
+        return;
+    }
+    uint32_t en = w.r(0x08), sts = w.r(0x0c), bark = w.r(0x10), bite = w.r(0x14);
+    IOLog("[YUDI-WDT] mode=%u en=%u sts=0x%x bark=%u (%u ms) bite=%u (%u ms)\n", mode, en, sts, bark, bark * 1000u / 32768u, bite, bite * 1000u / 32768u);
+    printf("[YUDI-WDT] mode=%u en=%u sts=0x%x bark=%u bite=%u\n", mode, en, sts, bark, bite);
+    if (mode >= 2) {
+        w.w(0x08, 0);
+        IOLog("[YUDI-WDT] disabled, en now %u\n", w.r(0x08));
+    }
+    for (unsigned n = 0;; n++) {
+        w.w(0x04, 1);
+        if (n % 20 == 0) IOLog("[YUDI-WDT] pet #%u en=%u sts=0x%x\n", n, w.r(0x08), w.r(0x0c));
+        IOSleep(3000);
+    }
+}
+
 extern "C" void native_touch_probe(void) {
+    unsigned wdt = 0;
+    static bool wdtStarted;
+    if (!wdtStarted && PE_parse_boot_argn("wdt-pet", &wdt, sizeof(wdt)) && wdt) {
+        wdtStarted = true;
+        thread_t wthread = nullptr;
+        if (kernel_thread_start(wdtThread, nullptr, &wthread) == KERN_SUCCESS) thread_deallocate(wthread);
+    }
     unsigned stage = 0;
     if (!PE_parse_boot_argn("touch", &stage, sizeof(stage)) || !stage) return;
     if (native_touch_stage_req) return;
