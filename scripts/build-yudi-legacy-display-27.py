@@ -563,6 +563,10 @@ for old, new in [
     ('48*65536/3048,kEdgeY=48*65536/2032', '48*65536/2880,kEdgeY=48*65536/1800'),
     ('transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320)',
      'transformCoordinate(xs[i],28800),y=transformCoordinate(ys[i],18000)'),
+    # touch-props=N (diagnostic, default 0): bit0 drops the Built-In property, bit1 DisplayIntegrated, bit2 DigitizerCollectionDispatch.
+    # Taps are absolute but drags behave like a transposed trackpad delta; these properties decide how macOS treats the digitizer.
+    ('if(touchOnly||touchEnabled){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}',
+     'if(touchOnly||touchEnabled){unsigned tp=0;PE_parse_boot_argn("touch-props",&tp,sizeof(tp));if(!(tp&1u))setProperty("Built-In",true);if(!(tp&2u))setProperty("DisplayIntegrated",true);if(!(tp&4u))setProperty("DigitizerCollectionDispatch",true);}'),
 ]:
     require(old in hid_txt, f'NativeHidInput.cpp missing: {old}')
     hid_txt = hid_txt.replace(old, new, 1)
