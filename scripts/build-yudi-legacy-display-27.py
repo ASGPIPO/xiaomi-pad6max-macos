@@ -1105,6 +1105,18 @@ dwc_repls = [
      '    stage(9);\n    IOLog("[YUDI-USB] bringUp OK id=0x%x smmu=0x%x rep=0x%x\\n", id, native_usb_stats[7], native_usb_stats[8]);\n    return true;'),
     ('void followOrientation() {',
      'void followOrientation() { return;'),
+    # Staged bring-up gate (yudi): usb-stop=N panics when stage N is reached, and at any failing (negative) stage, so the panic screen
+    # (no reset) names the last step that completed. Stages: 2 mapped, 3 rails voted, 4 GDSC on, 5 clocks/resets, 6 SMMU bank,
+    # 7 eUSB2 repeater, 8 PHY, 9 core up, 10 nub, 11 XDCI started, 12 role thread (gadget). Without usb-stop only an IOLog per stage.
+    ('void stage(int value) {native_usb_stats[0] = (uint32_t)value;}',
+     'void stage(int value) {\n'
+     '    native_usb_stats[0] = (uint32_t)value;\n'
+     '    static int stopAt = -1;\n'
+     '    if (stopAt < 0) {unsigned v = 0; stopAt = PE_parse_boot_argn("usb-stop", &v, sizeof v) ? (int)(v & 0xffu) : 0;}\n'
+     '    IOLog("[YUDI-USB] stage %d\\n", value);\n'
+     '    if (stopAt > 0 && (value < 0 || value >= stopAt)) panic("[YUDI-USB] usb-stop=%d reached stage %d", stopAt, value);\n'
+     '}'),
+    ('#include <kern/thread.h>\n', '#include <kern/thread.h>\n#include <kern/debug.h>\n#include <pexpert/pexpert.h>\n'),
     # yudi maps no TCSR window (the SM8550 TCSR writes were dropped from clocksAndResets), so drop the now-unused Region.
     ('Region gGcc, gScratch, gPhy, gTcsrMap;',
      'Region gGcc, gScratch, gPhy;'),
