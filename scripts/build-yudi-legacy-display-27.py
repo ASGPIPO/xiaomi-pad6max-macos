@@ -1108,13 +1108,43 @@ dwc_repls = [
     # Staged bring-up gate (yudi): usb-stop=N panics when stage N is reached, and at any failing (negative) stage, so the panic screen
     # (no reset) names the last step that completed. Stages: 2 mapped, 3 rails voted, 4 GDSC on, 5 clocks/resets, 6 SMMU bank,
     # 7 eUSB2 repeater, 8 PHY, 9 core up, 10 nub, 11 XDCI started, 12 role thread (gadget). Without usb-stop only an IOLog per stage.
+    # Each stop has a literal message because the panic screen draws the format string, not the formatted text.
     ('void stage(int value) {native_usb_stats[0] = (uint32_t)value;}',
      'void stage(int value) {\n'
      '    native_usb_stats[0] = (uint32_t)value;\n'
      '    static int stopAt = -1;\n'
      '    if (stopAt < 0) {unsigned v = 0; stopAt = PE_parse_boot_argn("usb-stop", &v, sizeof v) ? (int)(v & 0xffu) : 0;}\n'
      '    IOLog("[YUDI-USB] stage %d\\n", value);\n'
-     '    if (stopAt > 0 && (value < 0 || value >= stopAt)) panic("[YUDI-USB] usb-stop=%d reached stage %d", stopAt, value);\n'
+     '    if (stopAt <= 0 || (value > 0 && value < stopAt)) return;\n'
+     '    // The panic screen draws panic()\'s format string itself, so every stop has its own literal text.\n'
+     '    switch (value) {\n'
+     '    case 1: panic("[YUDI-USB] usb-stop: REACHED STAGE 1 (entry, nothing done)");\n'
+     '    case 2: panic("[YUDI-USB] usb-stop: REACHED STAGE 2 (MMIO mapped)");\n'
+     '    case 3: panic("[YUDI-USB] usb-stop: REACHED STAGE 3 (power rails voted)");\n'
+     '    case 4: panic("[YUDI-USB] usb-stop: REACHED STAGE 4 (GDSC on)");\n'
+     '    case 5: panic("[YUDI-USB] usb-stop: REACHED STAGE 5 (clocks and resets)");\n'
+     '    case 6: panic("[YUDI-USB] usb-stop: REACHED STAGE 6 (SMMU bank)");\n'
+     '    case 7: panic("[YUDI-USB] usb-stop: REACHED STAGE 7 (eUSB2 repeater)");\n'
+     '    case 8: panic("[YUDI-USB] usb-stop: REACHED STAGE 8 (PHY and UTMI clock)");\n'
+     '    case 9: panic("[YUDI-USB] usb-stop: REACHED STAGE 9 (core ID ok)");\n'
+     '    case 10: panic("[YUDI-USB] usb-stop: REACHED STAGE 10 (nub registered)");\n'
+     '    case 11: panic("[YUDI-USB] usb-stop: REACHED STAGE 11 (XDCI started)");\n'
+     '    case 12: panic("[YUDI-USB] usb-stop: REACHED STAGE 12 (role thread, device mode)");\n'
+     '    case -1: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -1 (map)");\n'
+     '    case -2: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -2 (rails)");\n'
+     '    case -3: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -3 (GDSC)");\n'
+     '    case -4: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -4 (clocks)");\n'
+     '    case -5: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -5 (SMMU)");\n'
+     '    case -6: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -6 (repeater)");\n'
+     '    case -9: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -9 (core ID)");\n'
+     '    case -12: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -12 (nub alloc)");\n'
+     '    case -13: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -13 (nub attach)");\n'
+     '    case -14: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -14 (XDCI init)");\n'
+     '    case -15: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -15 (XDCI attach)");\n'
+     '    case -16: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -16 (XDCI start)");\n'
+     '    case -17: panic("[YUDI-USB] usb-stop: FAILED AT STAGE -17 (role thread)");\n'
+     '    default: panic("[YUDI-USB] usb-stop: OTHER STAGE");\n'
+     '    }\n'
      '}'),
     ('#include <kern/thread.h>\n', '#include <kern/thread.h>\n#include <kern/debug.h>\n#include <pexpert/pexpert.h>\n'),
     # yudi maps no TCSR window (the SM8550 TCSR writes were dropped from clocksAndResets), so drop the now-unused Region.
