@@ -1461,11 +1461,13 @@ dwc_src.write_text(dwc_txt)
 
 usb_flags = ('-I', str(USB_OUT), '-I', str(USB_SRC), '-I', str(KITS), '-Wno-unused-function', '-Wno-unused-const-variable')
 compile_cpp(dwc_src, USB_OUT / 'QcomDwc3.o', usb_flags)
+compile_cpp(KITS / 'YudiUsbCdc.cpp', USB_OUT / 'YudiUsbCdc.o', ('-I', str(KITS), '-mgeneral-regs-only'))
 usb_probe_src = USB_OUT / 'UsbProbe.cpp'
 usb_probe_txt = (KITS / 'UsbProbe.cpp').read_text()
 usb_probe_txt = usb_probe_txt.replace(
     'extern "C" void qcom_dwc3_host_load(int);',
     'extern "C" void qcom_dwc3_host_load(int);\n'
+    'extern "C" void yudi_usb_cdc_run(void);\n'
     'extern "C" int boot_reset_probe(char *, unsigned);\n'
     'extern "C" int boot_reset_mark_bootloader(char *, unsigned);',
     1
@@ -1482,7 +1484,17 @@ usb_probe_txt = usb_probe_txt.replace(
     '        int mrc = (prc == 0) ? boot_reset_mark_bootloader(mbuf, sizeof mbuf) : -1;\n'
     '        IOLog("[YUDI-FASTBOOT] probe=%d (%s) mark=%d (%s)\\n", prc, pbuf, mrc, mbuf);\n'
     '    }\n'
-    '    IOSleep(usbDelay);\n',
+    '    IOSleep(usbDelay);\n'
+    '    unsigned yudiCdc = 0;\n'
+    '    if (PE_parse_boot_argn("yudi-cdc", &yudiCdc, sizeof yudiCdc) && yudiCdc) {\n'
+    '        yudi_usb_cdc_run();\n'
+    '        thread_terminate(current_thread());\n'
+    '    }\n',
+    1
+)
+usb_probe_txt = usb_probe_txt.replace(
+    '    unsigned enabled = 0;\n    if (!PE_parse_boot_argn("usb", &enabled, sizeof enabled) || !enabled) return;',
+    '    unsigned enabled = 0, yudiCdc = 0;\n    PE_parse_boot_argn("usb", &enabled, sizeof enabled);\n    PE_parse_boot_argn("yudi-cdc", &yudiCdc, sizeof yudiCdc);\n    if (!enabled && !yudiCdc) return;',
     1
 )
 usb_probe_old = '                qcom_dwc3_publish();\n'
@@ -1625,7 +1637,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', HID_OUT / 'NvtFirmware.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', bl_late,
-     USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o',
+     USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',
      CF_OUT / 'CpuFreqProbe.o'])
 
 sources = [

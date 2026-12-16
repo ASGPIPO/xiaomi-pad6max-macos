@@ -1,0 +1,1120 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 6 Max 14 (yudi, SM8475) self-contained polling DWC3 USB2 High-Speed
+// dual-port CDC-ACM transport:
+//   - Port 0 (Interfaces 0/1, EP1 OUT/IN): live XNU kernel msgbuf console + commands
+//     ("help", "stats", "dmesg", "reboot fastboot", "reboot fastboot now")
+//   - Port 1 (Interfaces 2/3, EP3 OUT/IN): direct raw in-kernel TCP bridge to
+//     127.0.0.1:2222 (standalone sshd -D) via XNU kpi_socket
+//
+// Design: zero AppleUSBXDCI / AppleUSBDeviceMux / GIC SPI 165 dependencies.
+// Uses SM8475-proven polling DWC3 (GEVNTSIZ.INTMASK=1) + 64 KiB Normal-NC DMA
+// + dedicated apps_smmu SID 0x00 bank (default bank 21, Normal-NC Stage-1 or VA64 bypass).
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
+#include <kern/clock.h>
+#include <kern/task.h>
+#include <kern/thread.h>
+#include <netinet/in.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include <sys/errno.h>
+#include <sys/kpi_socket.h>
+#include <sys/socket.h>
+
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
+
+extern "C" {
+struct yudi_msgbuf {
+    int msg_magic;
+    int msg_size;
+    int msg_bufx;
+    int msg_bufr;
+    char *msg_bufc;
+};
+extern struct yudi_msgbuf *msgbufp;
+bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
+void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));
+int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
+int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
+int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
+int reboot_kernel(int, char *) __attribute__((weak_import));
+}
+
+namespace YudiCdc {
+
+// SM8475 hardware addresses
+constexpr uint64_t kCorePa = 0x0a600000ULL;
+constexpr uint64_t kQscratchPagePa = 0x0a6f8000ULL;
+constexpr uint32_t kQscratchOff = 0x800u;
+constexpr uint64_t kGccPa = 0x00100000ULL;
+constexpr uint64_t kSmmuPa = 0x15000000ULL;
+constexpr uint16_t kUsbSid = 0x0000u;
+
+// DWC3 register offsets (from 0x0a600000)
+constexpr uint32_t kGctl = 0xC110u;
+constexpr uint32_t kGsnpsid = 0xC120u;
+constexpr uint32_t kGuctl1 = 0xC11Cu;
+constexpr uint32_t kGusb2PhyCfg0 = 0xC200u;
+constexpr uint32_t kGusb3PipeCtl0 = 0xC2C0u;
+constexpr uint32_t kGevntAdrLo0 = 0xC400u;
+constexpr uint32_t kGevntAdrHi0 = 0xC404u;
+constexpr uint32_t kGevntSiz0 = 0xC408u;
+constexpr uint32_t kGevntCount0 = 0xC40Cu;
+constexpr uint32_t kDcfg = 0xC700u;
+constexpr uint32_t kDctl = 0xC704u;
+constexpr uint32_t kDevten = 0xC708u;
+constexpr uint32_t kDsts = 0xC70Cu;
+constexpr uint32_t kDalepena = 0xC720u;
+static inline uint32_t depCmdPar2(unsigned ep) { return 0xC800u + ep * 0x10u; }
+static inline uint32_t depCmdPar1(unsigned ep) { return 0xC804u + ep * 0x10u; }
+static inline uint32_t depCmdPar0(unsigned ep) { return 0xC808u + ep * 0x10u; }
+static inline uint32_t depCmd(unsigned ep) { return 0xC80Cu + ep * 0x10u; }
+
+constexpr uint32_t kDctlRunStop = 1u << 31;
+constexpr uint32_t kDctlCsftRst = 1u << 30;
+constexpr uint32_t kDstsDevCtrlHlt = 1u << 22;
+
+constexpr uint32_t kDepCmdAct = 1u << 10;
+constexpr uint32_t kDepCmdSetEpConfig = 0x01u;
+constexpr uint32_t kDepCmdSetXferRes = 0x02u;
+constexpr uint32_t kDepCmdSetStall = 0x04u;
+constexpr uint32_t kDepCmdClearStall = 0x05u;
+constexpr uint32_t kDepCmdStartXfer = 0x06u;
+constexpr uint32_t kDepCmdDepStartCfg = 0x09u;
+
+constexpr uint32_t kTrbHwo = 1u << 0;
+constexpr uint32_t kTrbLst = 1u << 1;
+constexpr uint32_t kTrbIoc = 1u << 11;
+constexpr uint32_t kTrbCtlNormal = 1u << 4;
+constexpr uint32_t kTrbCtlSetup = 2u << 4;
+constexpr uint32_t kTrbCtlStatus2 = 3u << 4;
+constexpr uint32_t kTrbCtlStatus3 = 4u << 4;
+constexpr uint32_t kTrbCtlData = 5u << 4;
+
+// 64 KiB DMA buffer layout
+constexpr uint32_t kDmaBytes = 65536u;
+constexpr uint32_t kEvtOff = 0x0000u;
+constexpr uint32_t kEp0Trb = 0x1000u;
+constexpr uint32_t kEp0Setup = 0x1100u;
+constexpr uint32_t kEp0Data = 0x1200u;
+constexpr uint32_t kConRxTrb = 0x2000u;
+constexpr uint32_t kConTxTrb = 0x2020u;
+constexpr uint32_t kSshRxTrb = 0x2040u;
+constexpr uint32_t kSshTxTrb = 0x2060u;
+constexpr uint32_t kConRxBuf = 0x4000u;
+constexpr uint32_t kConTxBuf = 0x5000u;
+constexpr uint32_t kSshRxBuf = 0x6000u;
+constexpr uint32_t kSshTxBuf = 0x7000u;
+
+struct Mmio {
+    IOMemoryMap *map = nullptr;
+    volatile uint32_t *va = nullptr;
+    bool open(uint64_t pa, size_t bytes, IOOptionBits cache = kIOMapInhibitCache) {
+        IODeviceMemory *d = IODeviceMemory::withRange(pa, bytes);
+        map = d ? d->map(kIOMapAnywhere | cache) : nullptr;
+        if (d) d->release();
+        va = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+        return va != nullptr;
+    }
+    uint32_t r(uint32_t off) const {
+        const uint32_t v = va[off / 4u];
+        __asm__ volatile("dmb oshld" ::: "memory");
+        return v;
+    }
+    void w(uint32_t off, uint32_t v) const {
+        va[off / 4u] = v;
+        __asm__ volatile("dsb oshst" ::: "memory");
+    }
+};
+
+static inline void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+
+static inline uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+static Mmio gCore, gGcc, gQscratchMap, gSmmu, gDma;
+static volatile uint32_t *gQscratch = nullptr;
+static IOBufferMemoryDescriptor *gDmaDesc = nullptr;
+static IOBufferMemoryDescriptor *gSmmuTable = nullptr;
+static uint8_t *gDmaBase = nullptr;
+static uint64_t gDmaPa = 0;
+static bool gDmaNeedsFlush = false;
+static unsigned gSmmuBank = 0, gSmmuPages = 0;
+static uint32_t gSnpsId = 0;
+
+static inline void dmaFlushRange(uint32_t off, uint32_t len) {
+    if (!gDmaNeedsFlush) {
+        barrier();
+        return;
+    }
+    uintptr_t p = reinterpret_cast<uintptr_t>(gDmaBase + off) & ~uintptr_t(63);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(gDmaBase + off + len);
+    for (; p < end; p += 64) __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    barrier();
+}
+
+static inline uint8_t *dmaPtr(uint32_t off) { return gDmaBase + off; }
+static inline volatile uint32_t *dmaU32(uint32_t off) {
+    return reinterpret_cast<volatile uint32_t *>(gDmaBase + off);
+}
+
+// Dual-port CDC-ACM composite device (VID 0x1209 PID 0x2730 — zero usbmuxd/remoted interference!)
+static const uint8_t kDeviceDesc[18] = {
+    18, 1, 0x00, 0x02,
+    0xEF, 0x02, 0x01,  // Misc / Common / IAD composite
+    64,
+    0x09, 0x12,        // idVendor = 0x1209 (pid.codes)
+    0x30, 0x27,        // idProduct = 0x2730
+    0x00, 0x01,        // bcdDevice = 1.00
+    1, 2, 3, 1
+};
+
+// 9 + 66 (CDC Port 0: Console, IF 0/1, EP 0x82/0x81/0x01) + 66 (CDC Port 1: SSH TCP, IF 2/3, EP 0x84/0x83/0x03) = 141
+static const uint8_t kConfigDesc[141] = {
+    // Configuration descriptor (9)
+    9, 2, 141, 0, 4, 1, 0, 0xC0, 50,
+
+    // Function 0: Console (IF 0, 1) — 66 bytes
+    8, 11, 0, 2, 2, 2, 1, 4,              // IAD
+    9, 4, 0, 0, 1, 2, 2, 1, 4,            // IF 0 CDC Control
+    5, 0x24, 0x00, 0x10, 0x01,            // CDC Header
+    5, 0x24, 0x01, 0x00, 1,               // CDC Call Mgmt (data IF 1)
+    4, 0x24, 0x02, 0x02,                  // CDC ACM
+    5, 0x24, 0x06, 0, 1,                  // CDC Union (ctrl 0, data 1)
+    7, 5, 0x82, 3, 16, 0, 16,             // EP 0x82 Int IN (phys EP 5)
+    9, 4, 1, 0, 2, 0x0A, 0, 0, 0,         // IF 1 CDC Data
+    7, 5, 0x81, 2, 0x00, 0x02, 0,         // EP 0x81 Bulk IN (phys EP 3)
+    7, 5, 0x01, 2, 0x00, 0x02, 0,         // EP 0x01 Bulk OUT (phys EP 2)
+
+    // Function 1: SSH Direct TCP Bridge (IF 2, 3) — 66 bytes
+    8, 11, 2, 2, 2, 2, 1, 5,              // IAD
+    9, 4, 2, 0, 1, 2, 2, 1, 5,            // IF 2 CDC Control
+    5, 0x24, 0x00, 0x10, 0x01,            // CDC Header
+    5, 0x24, 0x01, 0x00, 3,               // CDC Call Mgmt (data IF 3)
+    4, 0x24, 0x02, 0x02,                  // CDC ACM
+    5, 0x24, 0x06, 2, 3,                  // CDC Union (ctrl 2, data 3)
+    7, 5, 0x84, 3, 16, 0, 16,             // EP 0x84 Int IN (phys EP 9)
+    9, 4, 3, 0, 2, 0x0A, 0, 0, 0,         // IF 3 CDC Data
+    7, 5, 0x83, 2, 0x00, 0x02, 0,         // EP 0x83 Bulk IN (phys EP 7)
+    7, 5, 0x03, 2, 0x00, 0x02, 0          // EP 0x03 Bulk OUT (phys EP 6)
+};
+static_assert(sizeof(kConfigDesc) == 141, "Dual CDC config descriptor length");
+
+// State
+static unsigned gEvtOff = 0;
+static unsigned gEp0Stage = 0;
+static unsigned gCtrlBytes = 0;
+static unsigned gStatusDep = 1;
+static unsigned gPacket = 512;
+static bool gFailed = false;
+static bool gConfigured = false;
+static bool gDtr[2] = {false, false};
+static uint8_t gLineCoding[2][7] = {
+    {0x00, 0xC2, 0x01, 0x00, 0, 0, 8},
+    {0x00, 0xC2, 0x01, 0x00, 0, 0, 8}
+};
+static unsigned gPendingCodingPort = 0;
+static bool gPendingCoding = false;
+
+// Console port (EP2 OUT / EP3 IN)
+static bool gConRxActive = false;
+static bool gConTxActive = false;
+static bool gConZlp = false;
+static unsigned gConTxBytes = 0;
+static char gCmdLine[96] = {};
+static unsigned gCmdLen = 0;
+static bool gCmdDiscard = false;
+static uint8_t gConOutBuf[16384] = {};
+static unsigned gConOutHead = 0, gConOutSize = 0;
+static const char *gMsgBufPtr = nullptr;
+static int gMsgBufSize = 0;
+static int gMsgBufPos = 0;
+static bool gMsgSynced = false;
+
+// SSH direct TCP bridge port (EP6 OUT / EP7 IN <-> 127.0.0.1:gSshPort)
+static uint16_t gSshPort = 2222u;
+static socket_t gSshSock = nullptr;
+static bool gSshConnecting = false;
+static bool gSshConnected = false;
+static bool gSshPeerClosed = false;
+static uint64_t gSshNextRetryMs = 0;
+static bool gSshRxActive = false;
+static bool gSshTxActive = false;
+static bool gSshZlp = false;
+static unsigned gSshTxBytes = 0;
+static uint8_t gSshRxRing[32768] = {};
+static unsigned gSshRxHead = 0, gSshRxSize = 0;
+
+// Diagnostics
+static uint64_t gStatEvents = 0, gStatSshRx = 0, gStatSshTx = 0;
+static uint32_t gStatSshConns = 0, gStatSshErrs = 0;
+
+static void conEnqueue(const char *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (gConOutSize >= sizeof(gConOutBuf)) {
+            gConOutHead = (gConOutHead + 1u) % sizeof(gConOutBuf);
+            --gConOutSize;
+        }
+        gConOutBuf[(gConOutHead + gConOutSize) % sizeof(gConOutBuf)] = static_cast<uint8_t>(s[i]);
+        ++gConOutSize;
+    }
+}
+
+static void conPrint(const char *s) { conEnqueue(s, strlen(s)); }
+
+static void sshClose(bool peerClosed) {
+    if (gSshSock) {
+        sock_close(gSshSock);
+        gSshSock = nullptr;
+    }
+    gSshConnecting = false;
+    gSshConnected = false;
+    gSshPeerClosed = peerClosed;
+    gSshRxHead = 0;
+    gSshRxSize = 0;
+}
+
+static bool waitReg(uint32_t reg, uint32_t mask, uint32_t val, unsigned ms) {
+    for (unsigned i = 0; i < ms * 10u; ++i) {
+        if ((gCore.r(reg) & mask) == val) return true;
+        IODelay(100);
+    }
+    return (gCore.r(reg) & mask) == val;
+}
+
+static bool branchUnhalt(uint32_t off) {
+    volatile uint32_t *reg = gGcc.va + off / 4u;
+    *reg = *reg | 1u;
+    barrier();
+    for (unsigned i = 0; i < 1000u; ++i) {
+        const uint32_t v = *reg;
+        if (!(v & 0x80000000u) || (v & 2u)) return true;
+        IODelay(100);
+    }
+    return false;
+}
+
+static bool depCommand(unsigned ep, uint32_t command, uint32_t p0 = 0, uint32_t p1 = 0, uint32_t p2 = 0) {
+    gCore.w(depCmdPar0(ep), p0);
+    gCore.w(depCmdPar1(ep), p1);
+    gCore.w(depCmdPar2(ep), p2);
+    gCore.w(depCmd(ep), command | kDepCmdAct);
+    for (unsigned i = 0; i < 2000u; ++i) {
+        const uint32_t v = gCore.r(depCmd(ep));
+        if (!(v & kDepCmdAct)) {
+            if (((v >> 12) & 0xfu) == 0u) return true;
+            break;
+        }
+        IODelay(1);
+    }
+    IOLog("[YUDI-CDC] ep %u cmd 0x%x failed status=0x%x\n", ep, command, gCore.r(depCmd(ep)));
+    gFailed = true;
+    return false;
+}
+
+static bool startTransfer(unsigned ep, uint32_t trbOff, uint32_t bufOff, uint32_t size, uint32_t type) {
+    if (size) dmaFlushRange(bufOff, size);
+    volatile uint32_t *trb = dmaU32(trbOff);
+    const uint64_t bufPa = gDmaPa + bufOff;
+    trb[0] = static_cast<uint32_t>(bufPa);
+    trb[1] = static_cast<uint32_t>(bufPa >> 32);
+    trb[2] = size & 0x00ffffffu;
+    barrier();
+    trb[3] = type | kTrbLst | kTrbIoc | kTrbHwo;
+    dmaFlushRange(trbOff, 16u);
+    const uint64_t trbPa = gDmaPa + trbOff;
+    return depCommand(ep, kDepCmdStartXfer, static_cast<uint32_t>(trbPa >> 32), static_cast<uint32_t>(trbPa));
+}
+
+static bool configEndpoint(unsigned ep, unsigned type, unsigned maxPkt, unsigned fifo) {
+    uint32_t p0 = ((type & 3u) << 1) | ((maxPkt & 0x7ffu) << 3);
+    if (ep & 1u) p0 |= ((fifo & 0x1fu) << 17);
+    const uint32_t p1 = ((ep & 0x1fu) << 25) | (1u << 8) | (1u << 10); // XFER_COMPLETE + XFER_NOT_READY
+    return depCommand(ep, kDepCmdSetEpConfig, p0, p1) && depCommand(ep, kDepCmdSetXferRes, 1u);
+}
+
+static void armSetup() {
+    gEp0Stage = 0;
+    startTransfer(0, kEp0Trb, kEp0Setup, 8u, kTrbCtlSetup);
+}
+
+static void stallControl() {
+    depCommand(0, kDepCmdSetStall);
+    armSetup();
+}
+
+static void statusStage(unsigned ep) {
+    gEp0Stage = 3;
+    startTransfer(ep, kEp0Trb, kEp0Setup, 0u, gCtrlBytes ? kTrbCtlStatus3 : kTrbCtlStatus2);
+}
+
+static void controlData(unsigned ep, uint32_t len) {
+    gEp0Stage = 1;
+    startTransfer(ep, kEp0Trb, kEp0Data, ep ? len : (len < 64u ? len : 64u), kTrbCtlData);
+}
+
+static void disconnectAll() {
+    gConfigured = false;
+    gDtr[0] = gDtr[1] = false;
+    gConRxActive = gConTxActive = gConZlp = false;
+    gSshRxActive = gSshTxActive = gSshZlp = false;
+    gPendingCoding = false;
+    gCmdLen = 0;
+    gCmdDiscard = false;
+    sshClose(false);
+}
+
+static void resetEndpoints() {
+    disconnectAll();
+    gCore.w(kDalepena, 0u);
+    if (!depCommand(0, kDepCmdDepStartCfg) ||
+        !configEndpoint(0, 0, 64, 0) ||
+        !configEndpoint(1, 0, 64, 0)) return;
+    gCore.w(kDalepena, 3u);
+    armSetup();
+}
+
+static unsigned buildConfigDesc(uint8_t *out, bool otherSpeed) {
+    memcpy(out, kConfigDesc, sizeof(kConfigDesc));
+    if (otherSpeed) out[1] = 7u;
+    const unsigned pkt = otherSpeed ? (gPacket == 512u ? 64u : 512u) : gPacket;
+    for (unsigned n = 9u; n + 2u <= sizeof(kConfigDesc) && out[n] >= 2u; n += out[n]) {
+        if (out[n + 1u] == 5u && out[n] >= 7u && (out[n + 3u] & 3u) == 2u) {
+            out[n + 4u] = static_cast<uint8_t>(pkt & 0xffu);
+            out[n + 5u] = static_cast<uint8_t>(pkt >> 8);
+        }
+    }
+    return sizeof(kConfigDesc);
+}
+
+static unsigned buildStringDesc(unsigned index, uint8_t *out) {
+    if (index == 0u) {
+        out[0] = 4; out[1] = 3; out[2] = 9; out[3] = 4;
+        return 4;
+    }
+    const char *str = "";
+    switch (index) {
+        case 1: str = "UniXNU Yudi"; break;
+        case 2: str = "Yudi Dual CDC Console+SSH"; break;
+        case 3: str = "YUDI-SM8475-CDC"; break;
+        case 4: str = "Yudi Kernel Console"; break;
+        case 5: str = "Yudi SSH Bridge"; break;
+        default: break;
+    }
+    unsigned len = static_cast<unsigned>(strlen(str));
+    if (len > 60u) len = 60u;
+    out[0] = static_cast<uint8_t>(2u + 2u * len);
+    out[1] = 3u;
+    for (unsigned i = 0; i < len; ++i) {
+        out[2u + 2u * i] = static_cast<uint8_t>(str[i]);
+        out[3u + 2u * i] = 0u;
+    }
+    return out[0];
+}
+
+static void handleSetup() {
+    dmaFlushRange(kEp0Setup, 64u);
+    const uint8_t *in = dmaPtr(kEp0Setup);
+    const unsigned bmReq = in[0];
+    const unsigned bReq = in[1];
+    const unsigned wVal = static_cast<unsigned>(in[2]) | (static_cast<unsigned>(in[3]) << 8);
+    const unsigned wIdx = static_cast<unsigned>(in[4]) | (static_cast<unsigned>(in[5]) << 8);
+    gCtrlBytes = static_cast<unsigned>(in[6]) | (static_cast<unsigned>(in[7]) << 8);
+    gStatusDep = (bmReq & 0x80u) ? 0u : 1u;
+    uint8_t *out = dmaPtr(kEp0Data);
+    unsigned len = 0u;
+
+    if ((bmReq & 0x60u) == 0u && bReq == 6u && (bmReq & 0x80u)) {
+        switch (wVal >> 8) {
+            case 1: memcpy(out, kDeviceDesc, sizeof(kDeviceDesc)); len = sizeof(kDeviceDesc); break;
+            case 2: len = buildConfigDesc(out, false); break;
+            case 7: len = buildConfigDesc(out, true); break;
+            case 3: len = buildStringDesc(wVal & 0xffu, out); break;
+            case 6: {
+                const uint8_t q[10] = {10, 6, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0};
+                memcpy(out, q, 10); len = 10;
+                break;
+            }
+            default: stallControl(); return;
+        }
+    } else if (bmReq == 0x00u && bReq == 5u && !gCtrlBytes && wVal < 128u) {
+        gCore.w(kDcfg, (gCore.r(kDcfg) & ~(0x7fu << 3)) | (wVal << 3));
+        statusStage(1u);
+        return;
+    } else if (bmReq == 0x02u && bReq == 1u && !wVal && !gCtrlBytes) {
+        const unsigned ep = ((wIdx & 0xfu) << 1) | ((wIdx >> 7) & 1u);
+        if (wIdx > 0x8fu || (wIdx & 0x70u) || (ep != 2u && ep != 3u && ep != 5u && ep != 6u && ep != 7u && ep != 9u)) {
+            stallControl(); return;
+        }
+        depCommand(ep, kDepCmdClearStall);
+        statusStage(1u);
+        return;
+    } else if (bmReq == 0x00u && bReq == 9u && !gCtrlBytes && wVal <= 1u) {
+        if (gConfigured && wVal == 1u) { statusStage(1u); return; }
+        gConfigured = (wVal != 0u);
+        if (gConfigured) {
+            // Re-index non-EP0 transfer resources from 2
+            if (!depCommand(0, kDepCmdDepStartCfg | (2u << 16)) ||
+                !configEndpoint(2, 2, gPacket, 0) ||
+                !configEndpoint(3, 2, gPacket, 1) ||
+                !configEndpoint(5, 3, 16, 2) ||
+                !configEndpoint(6, 2, gPacket, 0) ||
+                !configEndpoint(7, 2, gPacket, 3) ||
+                !configEndpoint(9, 3, 16, 4)) return;
+            gCore.w(kDalepena, gCore.r(kDalepena) | 0x2ecu);
+            IOLog("[YUDI-CDC] host configured dual CDC-ACM (pkt=%u ssh_port=%u)\n", gPacket, gSshPort);
+        } else {
+            disconnectAll();
+        }
+        statusStage(1u);
+        return;
+    } else if (bmReq == 0x80u && bReq == 8u) {
+        out[0] = gConfigured ? 1u : 0u; len = 1u;
+    } else if ((bmReq & 0x60u) == 0u && bReq == 0u && (bmReq & 0x80u)) {
+        out[0] = (bmReq == 0x80u) ? 1u : 0u; out[1] = 0u; len = 2u;
+    } else if (bmReq == 0xA1u && bReq == 0x21u) {
+        const unsigned p = (wIdx == 2u) ? 1u : 0u;
+        memcpy(out, gLineCoding[p], 7); len = 7u;
+    } else if (bmReq == 0x21u && bReq == 0x20u && gCtrlBytes == 7u) {
+        gPendingCodingPort = (wIdx == 2u) ? 1u : 0u;
+        gPendingCoding = true;
+        controlData(0u, 7u);
+        return;
+    } else if (bmReq == 0x21u && bReq == 0x22u && !gCtrlBytes) {
+        const bool on = (wVal & 1u) != 0u;
+        if (wIdx == 0u) {
+            const bool prev = gDtr[0];
+            gDtr[0] = on;
+            if (on && !prev) {
+                gCmdLen = 0; gCmdDiscard = false;
+                conPrint("\r\n[YUDI-CDC] console attached (commands: help, stats, dmesg, reboot fastboot)\r\n");
+            }
+        } else if (wIdx == 2u) {
+            const bool prev = gDtr[1];
+            gDtr[1] = on;
+            if (!on) {
+                sshClose(false);
+            } else if (!prev) {
+                gSshPeerClosed = false;
+                gSshNextRetryMs = 0;
+            }
+        }
+        statusStage(1u);
+        return;
+    } else if (bmReq == 0x21u && bReq == 0x23u && !gCtrlBytes) {
+        statusStage(1u); return;
+    } else if (bmReq == 0x01u && bReq == 11u && !gCtrlBytes && !wVal) {
+        statusStage(1u); return;
+    } else if (bmReq == 0x81u && bReq == 10u) {
+        out[0] = 0u; len = 1u;
+    } else {
+        stallControl();
+        return;
+    }
+    if (len > gCtrlBytes) len = gCtrlBytes;
+    if (gCtrlBytes) controlData(1u, len);
+    else statusStage(gStatusDep);
+}
+
+static void handleConsoleCmd(const char *cmd) {
+    char buf[256];
+    if (!strcmp(cmd, "help")) {
+        conPrint("commands: help | stats | dmesg | reboot fastboot | reboot fastboot now\r\n");
+    } else if (!strcmp(cmd, "stats")) {
+        const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
+        const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
+        snprintf(buf, sizeof(buf),
+                 "id=0x%x pkt=%u ev=%llu dtr=%u/%u ssh_port=%u conn=%u/%u/%u rx=%llu tx=%llu conns=%u errs=%u gfsr=0x%x cbfsr=0x%x\r\n",
+                 gSnpsId, gPacket, gStatEvents, gDtr[0] ? 1u : 0u, gDtr[1] ? 1u : 0u,
+                 static_cast<unsigned>(gSshPort), gSshSock ? 1u : 0u, gSshConnecting ? 1u : 0u, gSshConnected ? 1u : 0u,
+                 gStatSshRx, gStatSshTx, gStatSshConns, gStatSshErrs, gfsr, cbfsr);
+        conPrint(buf);
+    } else if (!strcmp(cmd, "dmesg")) {
+        gMsgSynced = false;
+    } else if (!strcmp(cmd, "reboot fastboot")) {
+        conPrint("[YUDI-CDC] marking fastboot SDAM and calling clean reboot_kernel()...\r\n");
+        char pbuf[160] = {}, mbuf[80] = {};
+        if (boot_reset_probe) (void)boot_reset_probe(pbuf, sizeof(pbuf));
+        if (boot_reset_mark_bootloader) (void)boot_reset_mark_bootloader(mbuf, sizeof(mbuf));
+        if (reboot_kernel) (void)reboot_kernel(0, const_cast<char *>("fastboot"));
+        else if (boot_reset_bootloader) (void)boot_reset_bootloader(mbuf, sizeof(mbuf));
+    } else if (!strcmp(cmd, "reboot fastboot now")) {
+        conPrint("[YUDI-CDC] immediate hardware reset to fastboot...\r\n");
+        char pbuf[160] = {}, mbuf[80] = {};
+        if (boot_reset_probe) (void)boot_reset_probe(pbuf, sizeof(pbuf));
+        if (boot_reset_bootloader) (void)boot_reset_bootloader(mbuf, sizeof(mbuf));
+    } else {
+        conPrint("unknown command; try: help\r\n");
+    }
+}
+
+static void handleConsoleInput(const uint8_t *data, unsigned size) {
+    for (unsigned i = 0; i < size; ++i) {
+        const uint8_t c = data[i];
+        if (c == '\r' || c == '\n') {
+            if (gCmdLen && !gCmdDiscard) {
+                gCmdLine[gCmdLen] = 0;
+                handleConsoleCmd(gCmdLine);
+            }
+            gCmdLen = 0;
+            gCmdDiscard = false;
+        } else if (c < 32u || c > 126u || gCmdLen >= sizeof(gCmdLine) - 1u) {
+            gCmdDiscard = true;
+        } else if (!gCmdDiscard) {
+            gCmdLine[gCmdLen++] = static_cast<char>(c);
+        }
+    }
+}
+
+static void handleEpEvent(uint32_t ev) {
+    const unsigned ep = (ev >> 1) & 31u;
+    const unsigned kind = (ev >> 6) & 15u;
+    const unsigned status = (ev >> 12) & 15u;
+
+    if (ep >= 2u) {
+        if (kind != 1u) return; // XFERCOMPLETE only
+        if (ep == 2u && gConRxActive) {
+            dmaFlushRange(kConRxTrb, 16u);
+            const uint32_t trb2 = dmaU32(kConRxTrb)[2];
+            const uint32_t trb3 = dmaU32(kConRxTrb)[3];
+            const unsigned rem = trb2 & 0x00ffffffu;
+            if (!(trb3 & kTrbHwo) && rem <= gPacket && !(status & 1u)) {
+                const unsigned got = gPacket - rem;
+                if (got) {
+                    dmaFlushRange(kConRxBuf, got);
+                    handleConsoleInput(dmaPtr(kConRxBuf), got);
+                }
+            }
+            gConRxActive = false;
+        } else if (ep == 3u && gConTxActive) {
+            if (!(status & 1u) && gConTxBytes && (gConTxBytes % gPacket) == 0u) {
+                gConTxBytes = 0u;
+                gConZlp = true;
+            } else {
+                gConTxActive = false;
+                gConZlp = false;
+            }
+        } else if (ep == 6u && gSshRxActive) {
+            dmaFlushRange(kSshRxTrb, 16u);
+            const uint32_t trb2 = dmaU32(kSshRxTrb)[2];
+            const uint32_t trb3 = dmaU32(kSshRxTrb)[3];
+            const unsigned rem = trb2 & 0x00ffffffu;
+            if (!(trb3 & kTrbHwo) && rem <= 4096u && !(status & 1u)) {
+                const unsigned got = 4096u - rem;
+                if (got) {
+                    dmaFlushRange(kSshRxBuf, got);
+                    const uint8_t *src = dmaPtr(kSshRxBuf);
+                    for (unsigned i = 0; i < got && gSshRxSize < sizeof(gSshRxRing); ++i) {
+                        gSshRxRing[(gSshRxHead + gSshRxSize) % sizeof(gSshRxRing)] = src[i];
+                        ++gSshRxSize;
+                    }
+                    gStatSshRx += got;
+                }
+            }
+            gSshRxActive = false;
+        } else if (ep == 7u && gSshTxActive) {
+            if (!(status & 1u) && gSshTxBytes && (gSshTxBytes % gPacket) == 0u) {
+                gSshTxBytes = 0u;
+                gSshZlp = true;
+            } else {
+                gSshTxActive = false;
+                gSshZlp = false;
+            }
+        }
+        return;
+    }
+
+    // Control EP0/EP1
+    if (kind == 3u && gEp0Stage == 2u && status == 2u) { statusStage(ep); return; }
+    if (kind != 1u) return;
+    if (gEp0Stage == 0u) { handleSetup(); return; }
+    if (gEp0Stage == 1u) {
+        if (gPendingCoding) {
+            dmaFlushRange(kEp0Data, 7u);
+            memcpy(gLineCoding[gPendingCodingPort], dmaPtr(kEp0Data), 7u);
+            gPendingCoding = false;
+        }
+        gEp0Stage = 2u;
+        return;
+    }
+    if (gEp0Stage == 3u) armSetup();
+}
+
+static bool pollEvents() {
+    const uint32_t count = gCore.r(kGevntCount0) & 0xfffcu;
+    if (!count) return false;
+    if (count > 4096u) {
+        IOLog("[YUDI-CDC] event ring overrun count=%u\n", count);
+        gFailed = true;
+        return false;
+    }
+    for (uint32_t done = 0; done < count; done += 4u) {
+        dmaFlushRange(kEvtOff + gEvtOff, 4u);
+        const uint32_t ev = *dmaU32(kEvtOff + gEvtOff);
+        gEvtOff = (gEvtOff + 4u) & 4095u;
+        ++gStatEvents;
+        if (!(ev & 1u)) {
+            handleEpEvent(ev);
+        } else {
+            switch ((ev >> 8) & 15u) {
+                case 0u: disconnectAll(); break;
+                case 1u:
+                    gCore.w(kDcfg, gCore.r(kDcfg) & ~(0x7fu << 3));
+                    resetEndpoints();
+                    break;
+                case 2u:
+                    gPacket = ((gCore.r(kDsts) & 7u) == 0u) ? 512u : 64u;
+                    break;
+                default: break;
+            }
+        }
+    }
+    gCore.w(kGevntCount0, count);
+    return true;
+}
+
+static void pumpMsgbuf() {
+    struct yudi_msgbuf *m = msgbufp;
+    if (!m || !m->msg_bufc || m->msg_size <= 0) return;
+    const int size = m->msg_size;
+    int x = m->msg_bufx;
+    if (x < 0 || x >= size) x = 0;
+    if (!gMsgSynced || gMsgBufPtr != m->msg_bufc || gMsgBufSize != size) {
+        // Send last 8 KiB of boot log on attach
+        const int win = size > 8192 ? 8192 : size;
+        const int start = (x + size - win) % size;
+        for (int i = 0; i < win; ++i) {
+            const char c = m->msg_bufc[(start + i) % size];
+            if (c) conEnqueue(&c, 1u);
+        }
+        gMsgBufPtr = m->msg_bufc;
+        gMsgBufSize = size;
+        gMsgBufPos = x;
+        gMsgSynced = true;
+    } else {
+        int guard = 0;
+        while (gMsgBufPos != x && guard++ < 4096) {
+            const char c = m->msg_bufc[gMsgBufPos];
+            gMsgBufPos = (gMsgBufPos + 1 == size) ? 0 : (gMsgBufPos + 1);
+            if (c) conEnqueue(&c, 1u);
+        }
+    }
+}
+
+static bool pumpConsole() {
+    if (!gConfigured || !gDtr[0]) return false;
+    bool moved = false;
+    if (!gConRxActive) {
+        gConRxActive = startTransfer(2u, kConRxTrb, kConRxBuf, gPacket, kTrbCtlNormal);
+    }
+    if (gConZlp) {
+        gConZlp = false;
+        startTransfer(3u, kConTxTrb, kConTxBuf, 0u, kTrbCtlNormal);
+        return true;
+    }
+    if (gConTxActive) return false;
+    pumpMsgbuf();
+    if (!gConOutSize) return false;
+    unsigned len = gConOutSize > 2048u ? 2048u : gConOutSize;
+    uint8_t *dst = dmaPtr(kConTxBuf);
+    for (unsigned i = 0; i < len; ++i) {
+        dst[i] = gConOutBuf[(gConOutHead + i) % sizeof(gConOutBuf)];
+    }
+    gConOutHead = (gConOutHead + len) % sizeof(gConOutBuf);
+    gConOutSize -= len;
+    gConTxBytes = len;
+    gConTxActive = startTransfer(3u, kConTxTrb, kConTxBuf, len, kTrbCtlNormal);
+    moved = gConTxActive;
+    return moved;
+}
+
+static bool pumpSsh() {
+    if (!gConfigured || !gDtr[1]) return false;
+    bool moved = false;
+
+    // 1. Establish loopback TCP connection to 127.0.0.1:gSshPort
+    if (!gSshSock && !gSshPeerClosed) {
+        const uint64_t now = nowMs();
+        if (now >= gSshNextRetryMs) {
+            int err = sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, nullptr, &gSshSock);
+            if (!err && gSshSock) {
+                int one = 1;
+                (void)sock_setsockopt(gSshSock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                (void)sock_setsockopt(gSshSock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                sockaddr_in addr = {};
+                addr.sin_len = sizeof(addr);
+                addr.sin_family = AF_INET;
+                addr.sin_port = static_cast<uint16_t>((gSshPort >> 8) | (gSshPort << 8));
+                addr.sin_addr.s_addr = 0x0100007fu; // 127.0.0.1
+                err = sock_connect(gSshSock, reinterpret_cast<struct sockaddr *>(&addr), MSG_DONTWAIT);
+                if (err == 0) {
+                    gSshConnected = true;
+                    gSshConnecting = false;
+                    ++gStatSshConns;
+                    moved = true;
+                } else if (err == EINPROGRESS) {
+                    gSshConnecting = true;
+                    gSshConnected = false;
+                } else {
+                    sock_close(gSshSock);
+                    gSshSock = nullptr;
+                    ++gStatSshErrs;
+                    gSshNextRetryMs = now + 300ULL;
+                }
+            } else {
+                gSshSock = nullptr;
+                ++gStatSshErrs;
+                gSshNextRetryMs = now + 300ULL;
+            }
+        }
+    } else if (gSshSock && gSshConnecting) {
+        int soerr = 0;
+        int sz = sizeof(soerr);
+        int r = sock_getsockopt(gSshSock, SOL_SOCKET, SO_ERROR, &soerr, &sz);
+        if (r) soerr = r;
+        if (soerr) {
+            sock_close(gSshSock);
+            gSshSock = nullptr;
+            gSshConnecting = false;
+            ++gStatSshErrs;
+            gSshNextRetryMs = nowMs() + 300ULL;
+        } else {
+            sockaddr_in peer = {};
+            int pe = sock_getpeername(gSshSock, reinterpret_cast<struct sockaddr *>(&peer), sizeof(peer));
+            if (pe == 0) {
+                gSshConnecting = false;
+                gSshConnected = true;
+                ++gStatSshConns;
+                moved = true;
+            } else if (pe != ENOTCONN) {
+                sock_close(gSshSock);
+                gSshSock = nullptr;
+                gSshConnecting = false;
+                ++gStatSshErrs;
+                gSshNextRetryMs = nowMs() + 300ULL;
+            }
+        }
+    }
+
+    // 2. Arm USB Bulk OUT (EP6) whenever rxRing has room for 4096 bytes
+    if (!gSshRxActive && gSshConnected && (sizeof(gSshRxRing) - gSshRxSize) >= 4096u) {
+        gSshRxActive = startTransfer(6u, kSshRxTrb, kSshRxBuf, 4096u, kTrbCtlNormal);
+    }
+
+    // 3. Flush rxRing -> loopback socket
+    if (gSshSock && gSshConnected && gSshRxSize > 0u) {
+        const unsigned contig = sizeof(gSshRxRing) - gSshRxHead;
+        const unsigned chunk = gSshRxSize < contig ? gSshRxSize : contig;
+        struct iovec iov = {};
+        struct msghdr msg = {};
+        size_t sent = 0;
+        iov.iov_base = gSshRxRing + gSshRxHead;
+        iov.iov_len = chunk;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        const int err = sock_send(gSshSock, &msg, MSG_DONTWAIT, &sent);
+        if (sent > 0u) {
+            gSshRxHead = (gSshRxHead + static_cast<unsigned>(sent)) % sizeof(gSshRxRing);
+            gSshRxSize -= static_cast<unsigned>(sent);
+            moved = true;
+        }
+        if (err && err != EAGAIN && err != EWOULDBLOCK && err != EINPROGRESS) {
+            ++gStatSshErrs;
+            sshClose(true);
+            return moved;
+        }
+    }
+
+    // 4. Send pending ZLP on EP7 IN
+    if (gSshZlp) {
+        gSshZlp = false;
+        startTransfer(7u, kSshTxTrb, kSshTxBuf, 0u, kTrbCtlNormal);
+        return true;
+    }
+
+    // 5. Read loopback socket -> normal kernel buffer -> USB Bulk IN (EP7)
+    if (gSshSock && gSshConnected && !gSshTxActive) {
+        static uint8_t tmpBuf[4096];
+        struct iovec iov = {};
+        struct msghdr msg = {};
+        size_t got = 0;
+        iov.iov_base = tmpBuf;
+        iov.iov_len = sizeof(tmpBuf);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        const int err = sock_receive(gSshSock, &msg, MSG_DONTWAIT, &got);
+        if (!err && got > 0u) {
+            memcpy(dmaPtr(kSshTxBuf), tmpBuf, got);
+            gSshTxBytes = static_cast<unsigned>(got);
+            gStatSshTx += got;
+            gSshTxActive = startTransfer(7u, kSshTxTrb, kSshTxBuf, gSshTxBytes, kTrbCtlNormal);
+            moved = true;
+        } else if (!err && got == 0u) {
+            // Peer closed TCP cleanly
+            sshClose(true);
+        } else if (err && err != EAGAIN && err != EWOULDBLOCK && err != EINPROGRESS) {
+            ++gStatSshErrs;
+            sshClose(true);
+        }
+    }
+    return moved;
+}
+
+static bool setupSmmu() {
+    unsigned smmuMode = 1u; // 1 = Stage-1 Normal-NC (MAIR=0x44), 0 = VA64 bypass, 2 = Stage-1 WB-IS
+    PE_parse_boot_argn("yudi-cdc-smmu", &smmuMode, sizeof(smmuMode));
+    if (!gSmmu.open(kSmmuPa, 0xd0000u)) return false;
+
+    bool locked = false;
+    for (unsigned w = 0; w < 200u && !locked; ++w) {
+        if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { locked = true; break; }
+        if (sm8550_apps_smmu_lock()) { locked = true; break; }
+        IOSleep(1);
+    }
+    if (!locked) {
+        IOLog("[YUDI-CDC] apps_smmu lock timeout\n");
+        return false;
+    }
+    struct Unlocker { ~Unlocker() { if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock(); } } guard;
+
+    const uint32_t idr0 = gSmmu.r(0x20u), idr1 = gSmmu.r(0x24u), idr2 = gSmmu.r(0x28u);
+    unsigned groups = idr0 & 255u;
+    if (groups > 120u) groups = 120u;
+    const unsigned banks = idr1 & 255u;
+    const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    if ((idr1 >> 31) || !groups || banks < 2u || banks > 128u || pages > 128u || (pages + banks) * 4096u > 0xd0000u) {
+        return false;
+    }
+
+    uint64_t used[2] = {};
+    unsigned slot = 0xffffffffu;
+    for (unsigned i = 0; i < groups; ++i) {
+        const uint32_t smr = gSmmu.r(0x800u + 4u * i);
+        if (!(smr & 0x80000000u)) {
+            if (slot == 0xffffffffu) slot = i;
+            continue;
+        }
+        const uint32_t s2cr = gSmmu.r(0xc00u + 4u * i);
+        if (((smr ^ kUsbSid) & 0xffffu & ~((smr >> 16) & 0x7fffu)) == 0u) {
+            if (((smr >> 16) & 0x7fffu) != 0u) return false;
+            slot = i;
+        }
+        if (((s2cr >> 16) & 3u) == 0u) used[(s2cr & 127u) / 64u] |= 1ULL << ((s2cr & 127u) % 64u);
+    }
+    if (slot == 0xffffffffu) return false;
+
+    unsigned wantBank = 21u;
+    PE_parse_boot_argn("yudi-cdc-bank", &wantBank, sizeof(wantBank));
+    unsigned bank = 0xffffffffu;
+    for (unsigned b = wantBank; b < banks && b < 28u; ++b) {
+        if ((used[b / 64u] >> (b % 64u)) & 1ULL) continue;
+        if (gSmmu.r((pages + b) * 4096u) & 1u) continue;
+        bank = b;
+        break;
+    }
+    if (bank == 0xffffffffu) return false;
+
+    const uint32_t cbOff = (pages + bank) * 4096u;
+    gSmmu.w(cbOff + 0x00u, 0u); // SCTLR = 0
+    gSmmu.w(0x1800u + 4u * bank, 1u); // CBA2R = VA64
+    gSmmu.w(0x1000u + 4u * bank, (smmuMode == 2u) ? (0x10000u | (0xfu << 12) | (3u << 8)) : 0x10000u);
+
+    if (smmuMode == 1u || smmuMode == 2u) {
+        gSmmuTable = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            4096u, 4096u);
+        if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return false;
+        uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
+        const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        bzero(table, 4096u);
+        // SM8475 qcom,use-3-lvl-tables self-ref L0->L1 + 2..63 GiB 1 GiB blocks
+        table[0] = (tablePa & ~0xfffULL) | 3ULL;
+        const uint64_t ngBit = (smmuMode == 1u) ? (1ULL << 11) : 0ULL;
+        for (uint64_t i = 2; i < 64; ++i) {
+            table[i] = (i << 30) | ngBit | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
+        }
+        for (uintptr_t p = reinterpret_cast<uintptr_t>(table); p < reinterpret_cast<uintptr_t>(table) + 4096u; p += 64) {
+            __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+        }
+        barrier();
+
+        const uint32_t oasCode = (idr2 >> 4) & 0xfu;
+        const uint32_t paSize = oasCode < 5u ? oasCode : 5u;
+        gSmmu.w(cbOff + 0x10u, paSize | (7u << 15)); // TCR2
+        gSmmu.w(cbOff + 0x30u, (smmuMode == 2u) ? (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23)) : (28u | (1u << 23))); // TCR
+        gSmmu.w(cbOff + 0x20u, static_cast<uint32_t>(tablePa));
+        gSmmu.w(cbOff + 0x24u, static_cast<uint32_t>(tablePa >> 32));
+        gSmmu.w(cbOff + 0x28u, 0u);
+        gSmmu.w(cbOff + 0x2cu, 0u);
+        // MAIR0: attr0 = 0x44 (Normal Non-Cacheable) for mode 1, 0xff (Normal WB) for mode 2
+        gSmmu.w(cbOff + 0x38u, (smmuMode == 1u) ? 0x44u : 0xffu);
+        gSmmu.w(cbOff + 0x3cu, 0u);
+        gSmmu.w(cbOff + 0x618u, 0u); // TLBIALL
+        gSmmu.w(cbOff + 0x7f0u, 0u); // TLBSYNC
+        for (unsigned i = 0; i < 10000u && (gSmmu.r(cbOff + 0x7f4u) & 1u); ++i) IODelay(10);
+        gSmmu.w(cbOff + 0x58u, gSmmu.r(cbOff + 0x58u)); // clear FSR
+        gSmmu.w(cbOff + 0x00u, (smmuMode == 1u) ? (1u | (1u << 5)) : (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12)));
+    }
+
+    gSmmu.w(0xc00u + 4u * slot, bank);
+    gSmmu.w(0x800u + 4u * slot, 0x80000000u | kUsbSid);
+    gSmmuBank = bank;
+    gSmmuPages = pages;
+    IOLog("[YUDI-CDC] smmu ok mode=%u slot=%u bank=%u sctlr=0x%x\n", smmuMode, slot, bank, gSmmu.r(cbOff));
+    return true;
+}
+
+static bool initHardware() {
+    unsigned port = 2222u;
+    PE_parse_boot_argn("yudi-cdc-port", &port, sizeof(port));
+    if (port > 0u && port < 65536u) gSshPort = static_cast<uint16_t>(port);
+
+    if (!gGcc.open(kGccPa, 0xa0000u) ||
+        !gCore.open(kCorePa, 0xe000u) ||
+        !gQscratchMap.open(kQscratchPagePa, 0x1000u)) {
+        IOLog("[YUDI-CDC] MMIO map failed\n");
+        return false;
+    }
+    gQscratch = gQscratchMap.va + kQscratchOff / 4u;
+
+    // Ensure USB30 GDSC is on (keep ABL state if already on)
+    volatile uint32_t *gdscReg = gGcc.va + 0x49004u / 4u;
+    if (!(*gdscReg & 0x80000000u)) {
+        *gdscReg = (*gdscReg & ~1u) | (1u << 11);
+        barrier();
+        for (unsigned i = 0; i < 1000u && !(*gdscReg & 0x80000000u); ++i) IODelay(100);
+        if (!(*gdscReg & 0x80000000u)) {
+            IOLog("[YUDI-CDC] GDSC fail 0x%x\n", *gdscReg);
+            return false;
+        }
+    }
+
+    // Ensure SM8475 USB GCC branches are unhalted
+    static const uint32_t kBranches[6] = {0x49088u, 0x49018u, 0x49084u, 0x49020u, 0x49024u, 0x9c00cu};
+    for (uint32_t b : kBranches) {
+        if (!branchUnhalt(b)) {
+            IOLog("[YUDI-CDC] branch 0x%x halt fail\n", b);
+            return false;
+        }
+    }
+
+    // Select UTMI clock if QSCRATCH doesn't already have it set
+    if ((gQscratch[0x8u / 4u] & 9u) != 9u) {
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] | (1u << 8); barrier(); IOSleep(1);
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] | 9u; barrier(); IOSleep(1);
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] & ~(1u << 8); barrier();
+    }
+
+    gSnpsId = gCore.r(kGsnpsid);
+    const uint32_t hi = gSnpsId & 0xffff0000u;
+    if (hi != 0x33310000u && hi != 0x55330000u && hi != 0x55340000u) {
+        IOLog("[YUDI-CDC] unexpected GSNPSID=0x%x\n", gSnpsId);
+        return false;
+    }
+
+    // Allocate 64 KiB physically contiguous DMA buffer
+    gDmaDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+        kDmaBytes, 4096u);
+    if (!gDmaDesc || gDmaDesc->prepare() != kIOReturnSuccess) {
+        IOLog("[YUDI-CDC] DMA alloc failed\n");
+        return false;
+    }
+    void *cachedVa = gDmaDesc->getBytesNoCopy();
+    bzero(cachedVa, kDmaBytes);
+    for (uintptr_t p = reinterpret_cast<uintptr_t>(cachedVa); p < reinterpret_cast<uintptr_t>(cachedVa) + kDmaBytes; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    barrier();
+    gDmaPa = gDmaDesc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+
+    // Prefer Normal Non-Cacheable mapping so CPU & DWC3 never fight over cache lines
+    if (gDma.open(gDmaPa, kDmaBytes, kIOMapWriteCombineCache)) {
+        gDmaBase = reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gDma.va));
+        gDmaNeedsFlush = false;
+    } else {
+        gDmaBase = static_cast<uint8_t *>(cachedVa);
+        gDmaNeedsFlush = true;
+    }
+
+    if (!setupSmmu()) {
+        IOLog("[YUDI-CDC] SMMU setup failed\n");
+        return false;
+    }
+
+    // Halt controller cleanly before soft reset
+    gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
+    (void)waitReg(kDsts, kDstsDevCtrlHlt, kDstsDevCtrlHlt, 250u);
+    gCore.w(kDevten, 0u);
+    gCore.w(kDalepena, 0u);
+
+    // Core soft reset (DCTL.CSFTRST)
+    gCore.w(kDctl, gCore.r(kDctl) | kDctlCsftRst);
+    if (!waitReg(kDctl, kDctlCsftRst, 0u, 250u)) {
+        IOLog("[YUDI-CDC] CSFTRST timeout\n");
+        return false;
+    }
+
+    // Device mode + disable clock gating; disable PHY suspend & LPM
+    gCore.w(kGctl, (gCore.r(kGctl) & ~(3u << 12)) | (2u << 12) | 1u);
+    gCore.w(kGusb2PhyCfg0, gCore.r(kGusb2PhyCfg0) & ~((1u << 6) | (1u << 8)));
+    gCore.w(kGusb3PipeCtl0, gCore.r(kGusb3PipeCtl0) & ~(1u << 17));
+    gCore.w(kGuctl1, gCore.r(kGuctl1) | (1u << 26)); // DEV_FORCE_20_CLK_FOR_30_CLK
+    gCore.w(kDcfg, gCore.r(kDcfg) & ~(0x3ffu | (1u << 22))); // High-Speed, addr 0, LPM_CAP=0
+
+    // Event buffer: 4096 bytes, polling mode (INTMASK = bit 31)
+    gCore.w(kGevntAdrLo0, static_cast<uint32_t>(gDmaPa + kEvtOff));
+    gCore.w(kGevntAdrHi0, static_cast<uint32_t>((gDmaPa + kEvtOff) >> 32));
+    gCore.w(kGevntSiz0, 4096u | (1u << 31));
+    gCore.w(kGevntCount0, 0u);
+    gEvtOff = 0u;
+
+    resetEndpoints();
+    if (gFailed) return false;
+
+    gCore.w(kDevten, 0x0fu);
+
+    // Assert Qualcomm QSCRATCH VBUS override and connect (RUN_STOP)
+    gQscratch[0x30u / 4u] = gQscratch[0x30u / 4u] | (1u << 24);
+    gQscratch[0x10u / 4u] = gQscratch[0x10u / 4u] | (1u << 20) | (1u << 28);
+    barrier();
+    gCore.w(kDctl, gCore.r(kDctl) | kDctlRunStop);
+
+    IOLog("[YUDI-CDC] ready id=0x%x dmaPa=0x%llx nc=%d bank=%u sshPort=%u\n",
+          gSnpsId, gDmaPa, gDmaNeedsFlush ? 0 : 1, gSmmuBank, static_cast<unsigned>(gSshPort));
+    return true;
+}
+
+} // namespace YudiCdc
+
+extern "C" void yudi_usb_cdc_run(void) {
+    using namespace YudiCdc;
+    if (!initHardware()) {
+        IOLog("[YUDI-CDC] init failed; continuing boot\n");
+        return;
+    }
+    while (!gFailed) {
+        unsigned burst = 0;
+        while (!gFailed && burst < 32u) {
+            const bool a = pollEvents();
+            const bool b = pumpConsole();
+            const bool c = pumpSsh();
+            if (!a && !b && !c) break;
+            ++burst;
+        }
+        IOSleep((gConfigured && (gDtr[0] || gDtr[1])) ? 1u : 5u);
+    }
+    gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
+    sshClose(false);
+    IOLog("[YUDI-CDC] stopped after controller error\n");
+}

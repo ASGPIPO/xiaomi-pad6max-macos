@@ -135,6 +135,7 @@ jobs:
           cp UniXNU-sheng/scripts/usb-xdci-26C5035r.json yudi-device/scripts/
           cp UniXNU-sheng/scripts/usb-xhci-26C5035r.json yudi-device/scripts/
           cp yudi-port-lab/package/YudiTouchProbe.cpp yudi-device/package/
+          cp yudi-port-lab/package/YudiUsbCdc.cpp yudi-device/package/
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
           chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py
