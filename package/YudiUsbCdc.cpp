@@ -85,7 +85,9 @@ constexpr uint32_t kDepCmdSetXferRes = 0x02u;
 constexpr uint32_t kDepCmdSetStall = 0x04u;
 constexpr uint32_t kDepCmdClearStall = 0x05u;
 constexpr uint32_t kDepCmdStartXfer = 0x06u;
+constexpr uint32_t kDepCmdEndXfer = 0x08u;
 constexpr uint32_t kDepCmdDepStartCfg = 0x09u;
+static inline uint32_t gTxFifoSiz(unsigned n) { return 0xC300u + n * 4u; }
 
 constexpr uint32_t kTrbHwo = 1u << 0;
 constexpr uint32_t kTrbLst = 1u << 1;
@@ -256,6 +258,7 @@ static unsigned gSshRxHead = 0, gSshRxSize = 0;
 // Diagnostics
 static uint64_t gStatEvents = 0, gStatSshRx = 0, gStatSshTx = 0;
 static uint32_t gStatSshConns = 0, gStatSshErrs = 0;
+static uint32_t gEpRscIdx[16] = {};
 
 static void conEnqueue(const char *s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -270,6 +273,19 @@ static void conEnqueue(const char *s, size_t n) {
 
 static void conPrint(const char *s) { conEnqueue(s, strlen(s)); }
 
+static void endEpTransfer(unsigned ep) {
+    if (ep >= 16u || !gEpRscIdx[ep]) return;
+    // DWC3 ENDTRANSFER with FORCE_RM (bit 9) + CMDIOC (bit 8)
+    const uint32_t cmd = kDepCmdEndXfer | (gEpRscIdx[ep] << 16) | (1u << 9) | (1u << 8);
+    gCore.w(depCmdPar0(ep), 0u);
+    gCore.w(depCmdPar1(ep), 0u);
+    gCore.w(depCmdPar2(ep), 0u);
+    gCore.w(depCmd(ep), cmd | kDepCmdAct);
+    for (unsigned i = 0; i < 2000u && (gCore.r(depCmd(ep)) & kDepCmdAct); ++i) IODelay(1);
+    IODelay(100);
+    gEpRscIdx[ep] = 0u;
+}
+
 static void sshClose(bool peerClosed) {
     if (gSshSock) {
         sock_close(gSshSock);
@@ -280,6 +296,12 @@ static void sshClose(bool peerClosed) {
     gSshPeerClosed = peerClosed;
     gSshRxHead = 0;
     gSshRxSize = 0;
+    if (!peerClosed) {
+        if (gSshRxActive) { endEpTransfer(6u); gSshRxActive = false; }
+        if (gSshTxActive) { endEpTransfer(7u); gSshTxActive = false; }
+        gSshZlp = false;
+        gSshTxBytes = 0u;
+    }
 }
 
 static bool waitReg(uint32_t reg, uint32_t mask, uint32_t val, unsigned ms) {
@@ -331,7 +353,9 @@ static bool startTransfer(unsigned ep, uint32_t trbOff, uint32_t bufOff, uint32_
     trb[3] = type | kTrbLst | kTrbIoc | kTrbHwo;
     dmaFlushRange(trbOff, 16u);
     const uint64_t trbPa = gDmaPa + trbOff;
-    return depCommand(ep, kDepCmdStartXfer, static_cast<uint32_t>(trbPa >> 32), static_cast<uint32_t>(trbPa));
+    if (!depCommand(ep, kDepCmdStartXfer, static_cast<uint32_t>(trbPa >> 32), static_cast<uint32_t>(trbPa))) return false;
+    if (ep < 16u) gEpRscIdx[ep] = (gCore.r(depCmd(ep)) >> 16) & 0x7fu;
+    return true;
 }
 
 static bool configEndpoint(unsigned ep, unsigned type, unsigned maxPkt, unsigned fifo) {
@@ -358,7 +382,8 @@ static void statusStage(unsigned ep) {
 
 static void controlData(unsigned ep, uint32_t len) {
     gEp0Stage = 1;
-    startTransfer(ep, kEp0Trb, kEp0Data, ep ? len : (len < 64u ? len : 64u), kTrbCtlData);
+    // DWC3 databook: Control OUT Data TRB size MUST be bMaxPacketSize0 (64 bytes), never a short length like 7!
+    startTransfer(ep, kEp0Trb, kEp0Data, ep ? len : 64u, kTrbCtlData);
 }
 
 static void disconnectAll() {
@@ -532,10 +557,13 @@ static void handleConsoleCmd(const char *cmd) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
         snprintf(buf, sizeof(buf),
-                 "id=0x%x pkt=%u ev=%llu dtr=%u/%u ssh_port=%u conn=%u/%u/%u rx=%llu tx=%llu conns=%u errs=%u gfsr=0x%x cbfsr=0x%x\r\n",
+                 "id=0x%x pkt=%u ev=%llu dtr=%u/%u ssh_port=%u conn=%u/%u/%u rx=%llu tx=%llu conns=%u errs=%u act=%u/%u txf=%x/%x/%x/%x gfsr=0x%x cbfsr=0x%x\r\n",
                  gSnpsId, gPacket, gStatEvents, gDtr[0] ? 1u : 0u, gDtr[1] ? 1u : 0u,
                  static_cast<unsigned>(gSshPort), gSshSock ? 1u : 0u, gSshConnecting ? 1u : 0u, gSshConnected ? 1u : 0u,
-                 gStatSshRx, gStatSshTx, gStatSshConns, gStatSshErrs, gfsr, cbfsr);
+                 gStatSshRx, gStatSshTx, gStatSshConns, gStatSshErrs,
+                 gSshRxActive ? 1u : 0u, gSshTxActive ? 1u : 0u,
+                 gCore.r(gTxFifoSiz(0)) & 0xffffu, gCore.r(gTxFifoSiz(1)) & 0xffffu,
+                 gCore.r(gTxFifoSiz(2)) & 0xffffu, gCore.r(gTxFifoSiz(3)) & 0xffffu, gfsr, cbfsr);
         conPrint(buf);
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;
