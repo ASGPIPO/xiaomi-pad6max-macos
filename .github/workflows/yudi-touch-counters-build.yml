@@ -1,0 +1,826 @@
+name: Yudi touch driver counters
+
+on:
+  push:
+    branches: [codex/yudi-stage3f-display]
+    paths: [.github/workflows/yudi-touch-counters-build.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yudi-xnu-12377-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout yudi-port-lab
+        uses: actions/checkout@v4
+        with:
+          ref: f8e6a35c13007f9be15577d647c6ae5d0d841097
+      - name: Run unit tests (memory + yudi_lab)
+        run: |
+          python3 -m unittest -v test_memory
+          python3 -m unittest discover -s tests -t . -v
+      - name: Run macOS 26C5035r preflight red-line audit
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "yudi_cli.py", "preflight",
+               "configs/board-macos-26C5035r.toml",
+               "configs/yudi_macos_26C5035r_defconfig"],
+              capture_output=True, text=True
+          )
+          print(proc.stdout)
+          data = json.loads(proc.stdout)
+          if not data.get("red_line_clean"):
+              raise SystemExit("ABORT: signature/AMFI red-line violation")
+          if not data.get("native_aes_safe"):
+              raise SystemExit("ABORT: CONFIG_XNU_NATIVE_AES must stay unset")
+          PY
+
+  xnu-build-macos26:
+    needs: preflight-audit
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_XNU_TARGET: macosx
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout yudi-port-lab
+        uses: actions/checkout@v4
+        with:
+          ref: f8e6a35c13007f9be15577d647c6ae5d0d841097
+          path: yudi-port-lab
+
+      - name: Checkout UniXNU core (with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 46e733132a52b16fb92f12802cfbe244814e6f2b
+          path: UniXNU
+          submodules: recursive
+
+      - name: Checkout UniXNU-sheng reference (package + xnu-12377 storage patches)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 639d6a008625ea9c47c5f1f59cc43bbc1641c5fb
+          path: UniXNU-sheng
+
+      - name: Install macOS kernel build dependencies
+        run: |
+          brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun clang --version
+
+      - name: Compute kernel SDK cache key
+        id: kernel-sdk
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = (
+              subprocess.check_output(["xcodebuild", "-version"])
+              + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
+          )
+          key = "yudi-macos27-xnu12377-s2-" + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              out.write(f"key={key}\n")
+          PY
+
+      - name: Restore feeds and kernel build cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
+
+      - name: Stage yudi macOS 27.3 (26C5035r) device definition
+        run: |
+          git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3
+          mkdir -p yudi-device/configs yudi-device/scripts/policies/macos-27.3-26C5035r yudi-device/package yudi-device/patches/xnu-12377 yudi-device/drivers yudi-device/firmware/novatek
+          cp -r UniXNU-sheng/package/* yudi-device/package/
+          cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
+          cp -r UniXNU-sheng/drivers/ShengHidInput yudi-device/drivers/
+          cp -r UniXNU-sheng/drivers/QcomDwc3 yudi-device/drivers/
+          cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
+          cp UniXNU-sheng/scripts/legacy-display-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/software-aes-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/net-ether-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/hid-device-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/usb-xdci-26C5035r.json yudi-device/scripts/
+          cp UniXNU-sheng/scripts/usb-xhci-26C5035r.json yudi-device/scripts/
+          cp yudi-port-lab/package/YudiTouchProbe.cpp yudi-device/package/
+          mkdir -p touch-diagnostics
+          cat > touch-diagnostics/touch-counters.patch <<'END_YUDI_touch_counters_patch'
+          --- a/package/YudiTouchProbe.cpp
+          +++ b/package/YudiTouchProbe.cpp
+          @@ -29,6 +29,8 @@
+           volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_step, native_touch_frames,
+               native_touch_valid, native_touch_contacts, native_touch_hid_reports;
+           volatile int native_touch_error;
+          +uint32_t yudi_touch_hid_successes;
+          +uint32_t yudi_touch_hid_last_status;
+           volatile int native_touch_last_x = -1, native_touch_last_y = -1;
+           volatile uint32_t native_touch_seq;
+           volatile uint32_t native_touch_count;
+          @@ -720,6 +722,27 @@
+               return false;
+           }
+           
+          +struct TouchTelemetry {
+          +    uint32_t rawFramesWithContact = 0;
+          +    int rawX = -1;
+          +    int rawY = -1;
+          +    uint64_t nextReport = 0;
+          +
+          +    void sample(int x, int y) {
+          +        ++rawFramesWithContact;
+          +        rawX = x;
+          +        rawY = y;
+          +    }
+          +    void report(uint64_t now, uint64_t period, bool active, uint32_t spiFrames,
+          +                uint32_t reportAttempts, uint32_t reportOK, uint32_t lastStatus) {
+          +        if (now < nextReport) return;
+          +        nextReport = now + period;
+          +        IOLog("[YUDI-TOUCH-DIAG] spi=%u raw=%u active=%u rx=%d ry=%d hid_try=%u hid_ok=%u hid_rc=0x%08x\n",
+          +              spiFrames, rawFramesWithContact, static_cast<unsigned>(active),
+          +              rawX, rawY, reportAttempts, reportOK, lastStatus);
+          +    }
+          +};
+          +
+           void touchThread(void *, wait_result_t) {
+               thread_set_thread_name(current_thread(), "yudi-touch");
+               IOSleep(1500);
+          @@ -778,7 +801,14 @@
+               uint8_t pt[kNvtPointLen];
+               uint32_t seenIrq = gTouchIrqEvents;
+               bool prevDown = false;
+          +    TouchTelemetry telemetry;
+          +    uint64_t reportPeriod = 0;
+          +    nanoseconds_to_absolutetime(1000000000ull, &reportPeriod);
+               for (;;) {
+          +        telemetry.report(mach_absolute_time(), reportPeriod, prevDown, native_touch_frames,
+          +                         native_touch_hid_reports,
+          +                         __atomic_load_n(&yudi_touch_hid_successes, __ATOMIC_RELAXED),
+          +                         __atomic_load_n(&yudi_touch_hid_last_status, __ATOMIC_RELAXED));
+                   if (irqArmed) {
+                       uint64_t deadline = 0;
+                       clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
+          @@ -801,6 +831,7 @@
+                   }
+                   int ids[kNvtFingers], xs[kNvtFingers], ys[kNvtFingers];
+                   unsigned count = 0;
+          +        bool sampledRaw = false;
+                   for (unsigned i = 0; i < kNvtFingers; ++i) {
+                       const uint8_t *t = pt + 6 * i;
+                       const unsigned id = t[0] >> 3;
+          @@ -808,6 +839,10 @@
+                       if (id == 0 || id > kNvtFingers || (st != 1 && st != 2)) continue;
+                       const uint32_t rx = ((uint32_t)t[1] << 8) | t[2];
+                       const uint32_t ry = ((uint32_t)t[3] << 8) | t[4];
+          +            if (!sampledRaw) {
+          +                telemetry.sample(static_cast<int>(rx), static_cast<int>(ry));
+          +                sampledRaw = true;
+          +            }
+                       if (rx >= gSpanX || ry >= gSpanY) continue;
+                       // Normalize into landscape 28800 x 18000 (matching NativeHidInput transformCoordinate(28800, 18000)).
+                       const uint32_t sx = (uint32_t)((uint64_t)rx * 17999ull / (gSpanX - 1u)); // 0..17999 (portrait X)
+          --- a/drivers/ShengHidInput/NativeHidInput.cpp
+          +++ b/drivers/ShengHidInput/NativeHidInput.cpp
+          @@ -243,6 +243,8 @@
+           #endif
+           #endif
+           }  // namespace edge
+          +extern "C" uint32_t yudi_touch_hid_successes __attribute__((weak_import));
+          +extern "C" uint32_t yudi_touch_hid_last_status __attribute__((weak_import));
+           class NativeHidInput : public IOHIDDevice {
+               OSDeclareDefaultStructors(NativeHidInput)
+               IOWorkLoop *inputLoop=nullptr;
+          @@ -330,6 +332,10 @@
+                   IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+                   OSSafeReleaseNULL(buffer);
+                   native_hid_input_observed(6,result);
+          +        if (&yudi_touch_hid_last_status)
+          +            __atomic_store_n(&yudi_touch_hid_last_status, static_cast<uint32_t>(result), __ATOMIC_RELAXED);
+          +        if (&yudi_touch_hid_successes && result==kIOReturnSuccess)
+          +            __atomic_fetch_add(&yudi_touch_hid_successes, 1u, __ATOMIC_RELAXED);
+                   native_touch_hid_reports=native_touch_hid_reports+1;
+               }
+               // The button driver's thread calls buttonsNotify on every change of the pressed set.
+          END_YUDI_touch_counters_patch
+          cat > touch-diagnostics/touch-counters.sh <<'END_YUDI_touch_counters_sh'
+          #!/bin/sh
+          # Run as the existing desktop diagnostics daemon, after Dock has started.
+          set -eu
+          gui_user=$1
+          gui_uid=$(/usr/bin/id -u "$gui_user")
+          [ "$gui_uid" -ge 501 ]
+          base='/Library/Application Support/UniXNU/AutoLogin'
+          dir=$(/usr/bin/mktemp -d /private/var/run/yudi-touch.XXXXXXXX)
+          /bin/chmod 755 "$dir"
+          trap '/bin/rm -f "$dir/sample" "$dir/next"; /bin/rmdir "$dir"' EXIT
+          (
+              n=0
+              seen=''
+              while [ "$n" -lt 90 ]; do
+                  line=$(/sbin/dmesg 2>/dev/null | /usr/bin/awk '
+                      /\[YUDI-TOUCH-DIAG\] spi=[0-9]+ raw=[0-9]+ / {
+                          sub(/^.*\[YUDI-TOUCH-DIAG\] /,""); last=$0
+                      }
+                      END{print last}')
+                  if [ -n "$line" ]; then seen=$line; fi
+                  {
+                      /bin/echo 'YUDI TOUCH    触控驱动 · 原始触点与 HID'
+                      /bin/echo '轻点屏幕中央空白处，观察 raw 和 hid_ok 是否增加。'
+                      /bin/echo
+                      if [ -n "$seen" ]; then
+                          /bin/echo "$seen" | /usr/bin/awk '{print $1,$2,$3,$4,$5; print $6,$7,$8}'
+                          [ -n "$line" ] || /bin/echo '当前未读到内核日志，保留最近一次读数。'
+                      else
+                          /bin/echo '尚未读到计数。请保持屏幕开启。'
+                      fi
+                  } > "$dir/next"
+                  /bin/chmod 644 "$dir/next"
+                  /bin/mv -f "$dir/next" "$dir/sample"
+                  n=$((n+1))
+                  /bin/sleep 2
+              done
+          ) &
+          writer=$!
+          /bin/launchctl asuser "$gui_uid" /usr/bin/sudo -n -H -u "$gui_user" \
+              /usr/bin/osascript -l JavaScript "$base/touch-counters.js" "$dir/sample" || :
+          kill "$writer" 2>/dev/null || :
+          wait "$writer" 2>/dev/null || :
+          END_YUDI_touch_counters_sh
+          cat > touch-diagnostics/touch-counters.js <<'END_YUDI_touch_counters_js'
+          function run(argv) {
+              ObjC.import('AppKit');
+              var app = $.NSApplication.sharedApplication;
+              app.setActivationPolicy(1);
+              var screen = $.NSScreen.mainScreen.visibleFrame;
+              var width = Math.min(screen.size.width - 24, 1040);
+              var frame = $.NSMakeRect(screen.origin.x+12, screen.origin.y+screen.size.height-270, width, 240);
+              var win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(frame, 3, 2, false);
+              win.title = 'Yudi  /  Touch driver counters';
+              win.releasedWhenClosed = false;
+              win.level = 3;
+              var label = $.NSTextField.alloc.initWithFrame($.NSMakeRect(18, 12, width-36, 210));
+              label.editable = false;
+              label.bezeled = false;
+              label.drawsBackground = false;
+              label.font = $.NSFont.monospacedSystemFontOfSize(19, 0);
+              win.contentView.addSubview(label);
+              win.orderFrontRegardless;
+              var prev = '';
+              var until = Date.now()+180000;
+              while (Date.now()<until && win.isVisible!==false) {
+                  var sample = $.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null);
+                  var value = sample && !sample.isNil() ? ObjC.unwrap(sample) : 'Waiting for touch driver counters...';
+                  if (value!==prev) {
+                      label.stringValue = value;
+                      win.displayIfNeeded;
+                      prev = value;
+                  }
+                  var event = app.nextEventMatchingMaskUntilDateInModeDequeue(0x7fffffff, $.NSDate.dateWithTimeIntervalSinceNow(1), $.NSDefaultRunLoopMode, true);
+                  if (event && !event.isNil()) app.sendEvent(event);
+              }
+              win.orderOut(null);
+          }
+          END_YUDI_touch_counters_js
+          cat > touch-diagnostics/test_telemetry.cpp <<'END_YUDI_test_telemetry_cpp'
+          #include <cstdint>
+          #include <cassert>
+          #include <cstdarg>
+          #include <cstdio>
+          #include <cstring>
+          static char row[256];
+          static unsigned logged;
+          static void IOLog(const char* format, ...) {
+              va_list args;
+              va_start(args,format);
+              vsnprintf(row,sizeof(row),format,args);
+              va_end(args);
+              ++logged;
+          }
+          struct TouchTelemetry {
+              uint32_t rawFramesWithContact = 0;
+              int rawX = -1;
+              int rawY = -1;
+              uint64_t nextReport = 0;
+          
+              void sample(int x, int y) {
+                  ++rawFramesWithContact;
+                  rawX = x;
+                  rawY = y;
+              }
+              void report(uint64_t now, uint64_t period, bool active, uint32_t spiFrames,
+                          uint32_t reportAttempts, uint32_t reportOK, uint32_t lastStatus) {
+                  if (now < nextReport) return;
+                  nextReport = now + period;
+                  IOLog("[YUDI-TOUCH-DIAG] spi=%u raw=%u active=%u rx=%d ry=%d hid_try=%u hid_ok=%u hid_rc=0x%08x\n",
+                        spiFrames, rawFramesWithContact, static_cast<unsigned>(active),
+                        rawX, rawY, reportAttempts, reportOK, lastStatus);
+              }
+          };
+          int main() {
+              TouchTelemetry telemetry;
+              telemetry.report(0,100,false,0,0,0,0);
+              assert(logged==1 && strstr(row,"raw=0 active=0 rx=-1 ry=-1"));
+              telemetry.sample(18001,27000);
+              telemetry.report(25,100,true,2,0,0,0);
+              assert(logged==1);
+              telemetry.report(100,100,false,12,3,2,0xe00002bc);
+              assert(logged==2 && strstr(row,"raw=1 active=0 rx=18001 ry=27000"));
+              assert(strstr(row,"hid_try=3 hid_ok=2 hid_rc=0xe00002bc"));
+              telemetry.report(200,100,false,23,4,3,0);
+              assert(strstr(row,"raw=1 active=0") && strstr(row,"hid_try=4 hid_ok=3"));
+              puts("Touch telemetry checks passed");
+          }
+          END_YUDI_test_telemetry_cpp
+          sh -n touch-diagnostics/touch-counters.sh
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror touch-diagnostics/test_telemetry.cpp -o "$RUNNER_TEMP/yudi-touch-test"
+          "$RUNNER_TEMP/yudi-touch-test"
+          PATCH="$PWD/touch-diagnostics/touch-counters.patch"
+          (cd yudi-device && git apply --check "$PATCH" && git apply "$PATCH")
+          cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
+          cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
+          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py
+          curl -fsSL "https://raw.githubusercontent.com/sm8450-mainline/firmware-xiaomi-yudi/main/usr/lib/firmware/qcom/sm8475/Xiaomi/yudi/novatek_nt36532_m80_fw_csot.bin" \
+            -o yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin
+          echo "ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4  yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin" | shasum -a 256 -c -
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch GpuPowerBoard.h for SM8475 (yudi, Adreno 730v3) — matched to hardware-verified SM8475 PongAdrenoClocks.c
+          gpb = Path("yudi-device/package/GpuPowerBoard.h")
+          txt = gpb.read_text()
+          repls = [
+              ("#define GPB_GCC_GPU_PAGE 0x00171000ULL", "#define GPB_GCC_GPU_PAGE 0x00181000ULL"),
+              ("#define GPB_GCC_VOTE_PAGE 0x00152000ULL", "#define GPB_GCC_VOTE_PAGE 0x00162000ULL"),
+              ("#define GPB_CC_CXO_AON_CLK 0x9004",
+               "#define GPB_CC_CXO_AON_CLK 0x9004\n#define GPB_CC_XO_RCGR 0x9010\n#define GPB_CC_HUB_AON_CLK 0x93e8\n#define GPB_CC_CAPE_PROBE_REG 0x9534"),
+              ("io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | sel << 8 | div)",
+               "io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | (1u << 20) | sel << 8 | div)"),
+              ("\n".join([
+                  "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+                  "        uint32_t m0 = 0, op0 = 0;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+                  "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)) goto io;",
+                  "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)) goto io;",
+                  "        o->step = 3;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_RESET_N) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, GPB_PLL_RUN)) goto io;",
+                  "        e = 1;",
+                  "        for (unsigned i = 0; i < 1500; ++i) {",
+                  "            ++o->lock_polls;",
+                  "            if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v)) goto io;",
+                  "            if (v & GPB_PLL_LOCK_DET) {e = 0; break;}",
+                  "            if (io->delay_us) io->delay_us(io->cookie, 1);",
+                  "        }",
+                  "        if (e) {o->failed = 1; goto out;}",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, v | GPB_PLL_OUT_MASK) ||",
+                  "            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+                  "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_OUTCTRL)) goto io;",
+                  "    }",
+                  "    o->step = 4;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5, &o->hub_cfg, &o->hub_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 5;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3, &o->gmu_cfg, &o->gmu_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 6;",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+              ]),
+               "\n".join([
+                  "    /* SM8475 (Cape): enable GCC SNOC DVM GFX clock, configure PLL0/PLL1 in STANDBY with RESET_N asserted,",
+                  "     * write Cape probe 0x9534=0, set HW_CLK_CTRL RCGs (GMU/HUB/XO), and enable hub_aon_clk (0x93e8). */",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX)) goto io;",
+                  "    if (io->delay_us) io->delay_us(io->cookie, 10);",
+                  "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+                  "        uint32_t m0 = 0, op0 = 0;",
+                  "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+                  "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)) goto io;",
+                  "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)) goto io;",
+                  "    }",
+                  "    o->step = 3;",
+                  "    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CAPE_PROBE_REG, 0)) goto io;",
+                  "    o->step = 4;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3, &o->hub_cfg, &o->hub_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    o->step = 5;",
+                  "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2, &o->gmu_cfg, &o->gmu_polls);",
+                  "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+                  "    { uint32_t xo_cfg = 0; unsigned xo_polls = 0; e = gpb_rcg_set(io, r, GPB_CC_XO_RCGR, 0, 1, &xo_cfg, &xo_polls); if (e) {o->failed = e < 0 ? 2 : 1; goto out;} }",
+                  "    o->step = 6;",
+                  "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_AON_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+                  "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+              ])),
+          ]
+          for old, new in repls:
+              assert old in txt, f"GpuPowerBoard.h missing: {old}"
+              txt = txt.replace(old, new, 1)
+          gpb.write_text(txt)
+
+          # Patch GpuPowerProbe.cpp for SM8475 (yudi, Adreno 730v3 0x07030002, 2 MiB GMEM)
+          gpp = Path("yudi-device/package/GpuPowerProbe.cpp")
+          ptxt = gpp.read_text()
+          prepls = [
+              ("    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX;",
+               "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX || off == GPB_GCC_GPU_SNOC_DVM_GFX;"),
+              ("           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK;",
+               "           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK || off == GPB_CC_XO_RCGR || off == GPB_CC_XO_RCGR + 4 || off == GPB_CC_HUB_AON_CLK || off == GPB_CC_CAPE_PROBE_REG;"),
+              ("    base[(bank0 + 0x4) / 4] = 0x301;",
+               "    base[(bank0 + 0x4) / 4] = 0x32b;"),
+              ("    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);",
+               "    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);\n    for (uint32_t qi = 0; qi < 4; ++qi) gpuWr(0x3c03u + qi, 0x00071620u);"),
+              ("    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);",
+               "    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);\n    gpuWr(0x00841u, 1u); gpuWr(0x00adau, 1u); gpuWr(0x00b30u, 1u);"),
+              ("constexpr uint64_t kCmdDbBase = 0x81c60000, kCmdDbBytes = 0x20000;",
+               "constexpr uint64_t kCmdDbBase = 0x80860000, kCmdDbBytes = 0x20000;"),
+              ("constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};",
+               "constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b290000, 0x03d00000, 0x03d9e000};"),
+              ("constexpr uint64_t kZapPhys = 0x9b09a000, kZapBytes = 0x2000;",
+               "constexpr uint64_t kZapPhys = 0x8b91a000, kZapBytes = 0x2000;"),
+              ("r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, hi - lo);",
+               "r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, (hi - lo + 0xfff) & ~0xfffull);"),
+              ("gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202);",
+               "gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020000);"),
+              ("gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 3 * 0x100000 - 1);",
+               "gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 2 * 0x100000 - 1);"),
+              ("NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43050a01u, 3u << 20,",
+               "NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x07030002u, 2u << 20,"),
+              ("step(info.chip_id == 0x43050a01u && info.gmem_bytes == (3u << 20) ? 0 : kIOReturnError);",
+               "step(info.chip_id == 0x07030002u && info.gmem_bytes == (2u << 20) ? 0 : kIOReturnError);"),
+              ("gColdConfig.chip_id = 0x43050a01;",
+               "gColdConfig.chip_id = 0x07030002;"),
+              ("gVoteInputs.chip_id = 0x43050a01;",
+               "gVoteInputs.chip_id = 0x07030002;"),
+              ("constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};",
+               "constexpr uint32_t kGpuMHz[9] = {0, 220, 317, 439, 515, 580, 645, 710, 765};"),
+              ("void setRow(unsigned slot, const char *text) {\n",
+               "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n"),
+              ("    IOSleep(10000);\n    native_gpu_power_stage = 1;",
+               "    IOSleep(2000);\n    native_gpu_power_stage = 1;"),
+              ("    if (bootArg(\"gpu-metal\", 0) == 1) publishMetal();",
+               "    if (bootArg(\"gpu-metal\", 0) == 1) { publishMetal(); IOLog(\"[YUDI-GPU-METAL] st=%u kx=%x err=%x reg=%u\\n\", (unsigned)gMetalStage, (unsigned)gMetalKext, (unsigned)gMetalStatus, (unsigned)gMetalRegistered); }"),
+          ]
+          for old, new in prepls:
+              assert old in ptxt, f"GpuPowerProbe.cpp missing: {old}"
+              ptxt = ptxt.replace(old, new, 1)
+          gpp.write_text(ptxt)
+          print("Patched GpuPowerBoard.h and GpuPowerProbe.cpp for SM8475 Adreno 730v3")
+          PY
+
+          cat > yudi-device/package/BootDiagExport.c <<'C'
+          #include <stdint.h>
+          volatile uint32_t boot_diag_files = 0;
+          volatile uint32_t boot_diag_alloc = 0;
+          volatile uint32_t boot_diag_skipped = 0;
+          volatile uint32_t boot_diag_errors = 0;
+          uint64_t boot_diag_scan(uint64_t budget) { (void)budget; return 0; }
+          int boot_diag_stream(int (*emit)(const void *, uint32_t, void *), void *ctx) { (void)emit; (void)ctx; return 0; }
+          void boot_diag_shot_tick(unsigned sec) { (void)sec; }
+          C
+
+          cat > yudi-device/scripts/build-yudi-diag-stubs.py <<'PY'
+          #!/usr/bin/env python3
+          """Provide weak stubs for multi-line weak_import diagnostic counters in BootLog.c."""
+          import argparse, subprocess
+          from pathlib import Path
+
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--tree", default=".")
+              args, _ = ap.parse_known_args()
+              out = Path(args.tree).resolve() / "build" / "yudi-diag-stubs"
+              out.mkdir(parents=True, exist_ok=True)
+              src = out / "YudiDiagStubs.c"
+              obj = out / "YudiDiagStubs.o"
+              arc = out / "libYudiDiagStubs.a"
+              src.write_text(
+                  "#include <stdint.h>\n"
+                  "#include <stddef.h>\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_touch_trace_freeze(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void boot_cache_input_capture(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int native_gpu_role_thread(void) { return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) size_t sheng_cpufreq_snapshot_text(char *b, size_t n) { (void)b; (void)n; return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) size_t sheng_cpufreq_lut_snapshot_copy(void *b, size_t n) { (void)b; (void)n; return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int nw_awdl_diag_rxcfg(void) { return 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) uint64_t *native_legacy_vsync_ring = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_paravirt_stage = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_paravirt_opens = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_paravirt_messages = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_paravirt_refused = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_sessions = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_frames_in = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_frames_out = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_frames_dropped = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_errors = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_error_stage = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile int32_t vt_host_error_value = 0;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_cpufreq_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_level_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_board_clock_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_video_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_wifi_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_bluetooth_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_keyboard_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_sleep_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_dpu_probe(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_stats[20];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_pipes[54];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int sheng_thermal_boost_snapshot(void *out) { (void)out; return 0; }\n"
+                  "static volatile uint32_t yudi_apps_smmu_held;\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sm8550_apps_smmu_unlock(void) { __atomic_store_n(&yudi_apps_smmu_held, 0u, __ATOMIC_RELEASE); }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\n",
+                  encoding="utf-8",
+              )
+              import json
+              rc_path = Path(args.tree).resolve() / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+              if rc_path.is_file():
+                  rc = json.loads(rc_path.read_text().strip().rstrip(","))
+                  cmd, cargs, idx = [], rc["arguments"], 0
+                  while idx < len(cargs):
+                      val = cargs[idx]
+                      if val == rc["file"]:
+                          cmd.append(str(src))
+                      elif val in ("-o", "-MF", "-MT", "-MJ"):
+                          if val == "-o":
+                              cmd += ["-o", str(obj)]
+                          idx += 1
+                      elif val == "-Xclang" and idx + 1 < len(cargs) and cargs[idx + 1].startswith("-W"):
+                          idx += 1
+                      elif not val.startswith("-W"):
+                          cmd.append(val)
+                      idx += 1
+                  subprocess.check_call(cmd, cwd=rc["directory"])
+              else:
+                  clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+                  sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+                  subprocess.check_call([clang, "-target", "arm64e-apple-ios27.0", "-mkernel", "-mbranch-protection=bti", "-isysroot", sdk, "-ffreestanding", "-fno-stack-protector", "-Os", "-c", str(src), "-o", str(obj)])
+              ar = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True).strip()
+              arc.unlink(missing_ok=True)
+              subprocess.check_call([ar, "rcs", str(arc), str(obj)])
+              print(f"Built {arc}")
+              return 0
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          chmod +x yudi-device/scripts/build-yudi-diag-stubs.py
+
+          cat > yudi-device/feeds.toml <<'TOML'
+          # xnu-12377 patch base (SM8550 GPU/Wi-Fi stay off on yudi; UFS 0x1d84000 + VROOTB01 + RamBlock enabled).
+          [[source]]
+          name = "sm8550"
+          kind = "soc"
+          git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+          commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+          TOML
+
+          cat > yudi-device/board.toml <<'TOML'
+          schema_version = 2
+
+          [board]
+          name = "yudi"
+          soc = "SM8475"
+          kit = "sheng"
+          soc_source = "sm8550"
+          os_profile = "macos-27.3-26C5035r"
+          description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): Stage-4 XNU 12377.121.6 macOS 27.3 with Adreno 730v3 Metal, NT36532 Touch, Buttons, Dual KTZ8866 Backlight, QcomDwc3 USB-C"
+
+          [components]
+          include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "Adreno740", "AdrenoMetal", "VerifiedRoot"]
+
+          [userdata]
+          first_lba = 3413504
+          last_lba = 61731834
+          lba_bytes = 4096
+
+          [kernel]
+          defconfig = "yudi_macos27_defconfig"
+          config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+          patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+          archives = [
+            "build-corecrypto-14.py",
+            "build-corecrypto-14.py --namespace",
+            "component:ArmDTPlatform",
+            "component:ArmCpu",
+            "build-libpthread-kernel.py",
+            "component:ShengUfs",
+            "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
+            "component:RamBlock",
+            "component:Adreno740",
+            "build-yudi-adreno730-kits.py",
+            "build-adreno740-accelerator.py",
+            "component:SoftwareAES",
+            "component:AppleKeyStoreState",
+            "build-yudi-legacy-display-27.py",
+            "build-yudi-diag-stubs.py"
+          ]
+          TOML
+
+          cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
+          # Xiaomi Pad 6 Max 14 (yudi) Stage-3 XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+          # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
+          CONFIG_XNU_BUILD_ARCHIVES=y
+          CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+          CONFIG_XNU_DT_PANIC_REGION=y
+          CONFIG_XNU_ARMVIRT_PLATFORM=n
+          CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/yudi-diag-stubs/libYudiDiagStubs.a"
+          CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+          CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+          CONFIG_XNU_SOURCE_STORAGE=y
+          CONFIG_XNU_OWNER_ROOT_AUDIT=y
+          CONFIG_XNU_OWNER_ROOT_TRUST=y
+          CONFIG_XNU_NATIVE_RAM_BLOCK=y
+          CONFIG_XNU_OWNER_CACHE_MOUNT=y
+          CONFIG_XNU_OWNER_CACHE_STARTUP=y
+          CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+          CONFIG_XNU_OWNER_DATA_MOUNT=y
+          CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+          CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
+          CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+          CONFIG_XNU_NATIVE_ADRENO=y
+          CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
+          CFG
+
+      - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 - <<'PY'
+          from pathlib import Path
+          # SM8475 (yudi) UFS SMMU stream ID is 0xe0 (yudi-capep-0x213.dtb: iommus = <&apps_smmu 0xe0 0x0>)
+          ufs_files = list(Path(".").rglob("NativeUfs.cpp"))
+          smmu_files = list(Path(".").rglob("SmmuTakeover.h"))
+          assert ufs_files and smmu_files, f"ShengUfs not found: ufs={ufs_files} smmu={smmu_files}"
+          for native_ufs in ufs_files:
+              txt = native_ufs.read_text()
+              txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
+              txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")
+              native_ufs.write_text(txt)
+              print(f"Patched {native_ufs}")
+          # SM8475 (yudi) apps-smmu@15000000: qcom,num-smr-override=0x78 (120), avoid TZ-protected top bank 56 (0x10e0)
+          for smmu_h in smmu_files:
+              stxt = smmu_h.read_text()
+              stxt = stxt.replace("if (count > 128) count = 128;", "if (count > 120) count = 120;")
+              stxt = stxt.replace("p.bank = banks - 1 - bankFromTop;", "p.bank = (banks > 28) ? (20 + bankFromTop) : (banks - 1 - bankFromTop);")
+              smmu_h.write_text(stxt)
+              print(f"Patched {smmu_h}")
+          # SM8475 (yudi) Adreno 730v3 a730_hwcg register values (from mainline Linux a7xx_catalog.c)
+          for hwinit in Path(".").rglob("NativeAdrenoA740HwInit.h"):
+              htxt = hwinit.read_text()
+              for old, new in [
+                  ("{0x000b4,0x22022222},", "{0x000b4,0x02022222},"),
+                  ("{0x000bc,0x003cf3cf},", "{0x000bc,0x0000f3cf},"),
+                  ("{0x000c8,0x22222222},", "{0x000c8,0x22220222},"),
+                  ("{0x00110,0x00000444},", "{0x00110,0x00000004},"),
+                  ("{0x0010f,0x00000222},", "{0x0010f,0x00000002},"),
+                  ("{0x00111,0x00222222},", "{0x00111,0x00002222},"),
+                  ("{0x00109,0x00000000},", "{0x00109,0x00004000},"),
+                  ("{0x00112,0x00000000},", "{0x00112,0x00002222},"),
+                  ("{0x00260,0x00000222},", "{0x00260,0x00000223},"),
+              ]:
+                  htxt = htxt.replace(old, new)
+              hwinit.write_text(htxt)
+              print(f"Patched {hwinit} for a730_hwcg")
+
+          # SM8475 (yudi) GMU cold-start fix (PongAdrenoGmu.c): release CX GBIF_HALT (0x3c45=0) before CM3 reset release,
+          # do NOT write GX GBIF_QSB_SIDE0..3 (0x3c03..0x3c06) while GX is off, extend poll to 100ms, and log every phase.
+          gmu_files = list(Path(".").rglob("ShengGmu.c"))
+          assert gmu_files, "ShengGmu.c not found"
+          for gmu_c in gmu_files:
+              gtxt = gmu_c.read_text()
+              if "[YUDI-GMU]" in gtxt:
+                  print(f"Already patched {gmu_c} (from cache)")
+                  continue
+              grepls = [
+                  ('#include "ShengGmuSource.h"',
+                   '#include "ShengGmuSource.h"\nextern void IOLog(const char *format, ...);'),
+                  ('if(now-start>=10000)return ShengGmuTimeout;',
+                   'if(now-start>=100000)return ShengGmuTimeout;'),
+                  ('    r->phase=1;uint32_t value;',
+                   '    IOLog("[YUDI-GMU] p1 check\\n");\n    r->phase=1;uint32_t value;'),
+                  ('    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {',
+                   '    IOLog("[YUDI-GMU] p2 rsc/pdc\\n");\n    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {\n        if(i==17)IOLog("[YUDI-GMU] p2 pdc\\n");'),
+                  ('    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||',
+                   '    IOLog("[YUDI-GMU] p2 fal/tcm\\n");\n    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||'),
+                  ('    r->phase=3;',
+                   '    IOLog("[YUDI-GMU] p3 fw load\\n");\n    r->phase=3;'),
+                  ('    r->phase=4;',
+                   '    IOLog("[YUDI-GMU] p4 cfg\\n");\n    r->phase=4;'),
+                  ('    for(unsigned i=0;i<4;++i)if(write32(d,ShengGmuGpu,(REG_GBIF_QSB_SIDE0+i)*4,0x71620,r)) {status=ShengGmuIoError;goto failed;}',
+                   '    IOLog("[YUDI-GMU] p4 gbif_halt=0\\n");\n    if(write32(d,ShengGmuGpu,0x3c45u*4,0,r) || d->io.barrier(d->io.cookie) || read32(d,ShengGmuGpu,0x3c45u*4,&value,r) || value) {status=ShengGmuIoError;goto failed;}'),
+                  ('    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}',
+                   '    IOLog("[YUDI-GMU] p5 reset=0\\n");\n    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}'),
+                  ('    r->firmware_ready_observed=1;',
+                   '    IOLog("[YUDI-GMU] p5 fwok=0x%x\\n", r->firmware_init_result);\n    r->firmware_ready_observed=1;'),
+                  ('    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;',
+                   '    IOLog("[YUDI-GMU] p6 hfiok=0x%x\\n", r->hfi_status);\n    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;'),
+              ]
+              for old, new in grepls:
+                  assert old in gtxt, f"ShengGmu.c missing: {old}"
+                  gtxt = gtxt.replace(old, new, 1)
+              gmu_c.write_text(gtxt)
+              print(f"Patched {gmu_c} for SM8475 GMU cold-start + phase IOLog")
+
+          # SM8475 (yudi) Adreno SMMU mask 0x400: attach both SID and SID|0x400 for GMU (5, 0x405) and GPU (0, 1, 0x400, 0x401)
+          for gmu_ctx in Path(".").rglob("NativeAdrenoGmuContext.cpp"):
+              ctxt = gmu_ctx.read_text()
+              old = "        const ArmSmmu4KStream route{slot,sid};\n        status=smmu_.attach(&route,1);"
+              new = "        const ArmSmmu4KStream route[2]={{slot,sid},{slot+1,uint16_t(sid|0x400u)}};\n        status=smmu_.attach(route,2);"
+              if old in ctxt:
+                  gmu_ctx.write_text(ctxt.replace(old, new, 1))
+                  print(f"Patched {gmu_ctx} for GMU SID 5+0x405")
+          for gpu_ctx in Path(".").rglob("NativeAdrenoGpuContext.cpp"):
+              ctxt = gpu_ctx.read_text()
+              old = "        const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};\n        status=smmu_.attach(routes,2);"
+              new = "        const ArmSmmu4KStream routes[4]={{slots[0],sids[0]},{slots[1],sids[1]},{slots[0]+4,uint16_t(sids[0]|0x400u)},{slots[1]+4,uint16_t(sids[1]|0x400u)}};\n        status=smmu_.attach(routes,4);"
+              if old in ctxt:
+                  gpu_ctx.write_text(ctxt.replace(old, new, 1))
+                  print(f"Patched {gpu_ctx} for GPU SID 0+1+0x400+0x401")
+          PY
+
+      - name: Compile XNU 12377.121.6 kernel (and prelink if enabled)
+        id: build-kernel
+        working-directory: UniXNU
+        run: |
+          ./unixnu build kernel --os macos-27
+
+      - name: Stage compiled XNU 12377.121.6 artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cp touch-diagnostics/touch-counters.{sh,js} artifacts/
+          printf "%s\n" "$GITHUB_SHA" > artifacts/BUILD_COMMIT.txt
+          OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27"
+          if [ -d "$OUT_DIR" ]; then
+            find "$OUT_DIR" -maxdepth 4 \( -name "kernel.macho" -o -name "mach.development.*" -o -name "xnu-inputs.json" -o -name "*prelink*.json" \) -type f -print0 \
+              | xargs -0 -I{} cp -v "{}" artifacts/ || true
+            (cd artifacts && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+            ls -lh artifacts/
+          fi
+
+      - name: Upload compiled XNU 12377.121.6 kernel artifacts
+        if: steps.build-kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-touch-counters-${{ github.sha }}
+          path: artifacts/
+          retention-days: 7
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-xnu-build-logs
+          path: |
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/logs/*.log
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+          retention-days: 3
+
+      - name: Save feeds and kernel build cache
+        if: always() && steps.build-kernel.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
