@@ -1204,16 +1204,16 @@ dwc_repls = [
      '        uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());\n'
      '        const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);\n'
      '        bzero(table, 4096);\n'
-     '        // Exact SmmuTakeover.h ufsSmmuFillIdentityL1: self-ref L0->L1 + 2..63 GiB WB-IS blocks.\n'
-     '        table[0] = (tablePa & ~0xfffull) | 3ull;\n'
-     '        for (uint64_t i = 2; i < 64; ++i) table[i] = (i << 30) | (1ull << 11) | (1ull << 10) | (3ull << 8) | (1ull << 6) | 1ull;\n'
+     '        // Stage-4.9: ShengUfs safe bank 21 + CBAR=0x10000 + TLBIALL + kIOMemoryMapperNone,\n'
+     '        // with QcomDwc3-proven Global L1 WB-IS blocks (no table[0], no nG), cacheable TCR walks, and SCTLR=M|TRE|AFE|CFRE|ASIDPNE (no CFIE).\n'
+     '        for (uint64_t i = 2; i < 64; ++i) table[i] = (i << 30) | (1ull << 10) | (3ull << 8) | (1ull << 6) | 1ull;\n'
      '        for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64)\n'
      '            __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");\n'
      '        barrier();\n'
      '        const uint32_t oasCode = (idr2 >> 4) & 0xfu;\n'
      '        const uint32_t paSize = oasCode < 5u ? oasCode : 5u;\n'
      '        cb[kCbTcr2 / 4] = paSize | (7u << 15);\n'
-     '        cb[kCbTcr / 4] = 28u | (1u << 23);\n'
+     '        cb[kCbTcr / 4] = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);\n'
      '        cb[kCbTtbr0 / 4] = (uint32_t)tablePa; cb[kCbTtbr0 / 4 + 1] = (uint32_t)(tablePa >> 32);\n'
      '        cb[kCbTtbr1 / 4] = 0; cb[kCbTtbr1 / 4 + 1] = 0;\n'
      '        cb[kCbMair0 / 4] = 0xffu; cb[kCbMair1 / 4] = 0;\n'
@@ -1221,7 +1221,7 @@ dwc_repls = [
      '        cb[0x618 / 4] = 0; cb[kCbTlbSync / 4] = 0; barrier(); // TLBIALL + TLBSYNC\n'
      '        for (unsigned i = 0; i < 10000 && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);\n'
      '        cb[kCbFsr / 4] = cb[kCbFsr / 4];\n'
-     '        cb[kCbSctlr / 4] = 1u | (1u << 5) | (1u << 6); // M | CFRE | CFIE\n'
+     '        cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12); // M | TRE | AFE | CFRE | ASIDPNE\n'
      '        barrier();\n'
      '    }\n'
      '    gSmmu.va[(0xc00 + 4 * slot) / 4] = bank; barrier();\n'
@@ -1282,8 +1282,11 @@ dwc_repls = [
      '        stage(7);\n'
      '        gSuperSpeed = false;\n'
      '        unsigned wantUtmi = 0; PE_parse_boot_argn("usb-utmi", &wantUtmi, sizeof wantUtmi);\n'
-     '        if (wantUtmi || !(gScratch.va[0x8 / 4] & 1u)) selectUtmiClock();\n'
+     '        if (wantUtmi || (gScratch.va[0x8 / 4] & 9u) != 9u) selectUtmiClock();\n'
      '    }'),
+    # SM8475 capep.dts sets snps,disable-clk-gating (GCTL bit 0 = DWC3_GCTL_DSBLCLKGTNG)
+    ('        write(0x110, (gctl & ~(3u << 12)) | 2u << 12);',
+     '        write(0x110, (gctl & ~(3u << 12)) | (2u << 12) | 1u);'),
     ('        nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);',
      '        unsigned usbCfg = 0; PE_parse_boot_argn("usb-cfg", &usbCfg, sizeof usbCfg);\n'
      '        if (usbCfg == 1) nub->setProperty("configuration-string", (void *)"AppleUSBNCM", 12);\n'
@@ -1357,6 +1360,28 @@ usb_flags = ('-I', str(USB_OUT), '-I', str(USB_SRC), '-I', str(KITS), '-Wno-unus
 compile_cpp(dwc_src, USB_OUT / 'QcomDwc3.o', usb_flags)
 usb_probe_src = USB_OUT / 'UsbProbe.cpp'
 usb_probe_txt = (KITS / 'UsbProbe.cpp').read_text()
+usb_probe_txt = usb_probe_txt.replace(
+    'extern "C" void qcom_dwc3_host_load(int);',
+    'extern "C" void qcom_dwc3_host_load(int);\n'
+    'extern "C" int boot_reset_probe(char *, unsigned);\n'
+    'extern "C" int boot_reset_mark_bootloader(char *, unsigned);',
+    1
+)
+usb_probe_txt = usb_probe_txt.replace(
+    '    IOSleep(3000);\n',
+    '    unsigned usbDelay = 8000;\n'
+    '    PE_parse_boot_argn("usb-delay", &usbDelay, sizeof usbDelay);\n'
+    '    if (usbDelay > 60000) usbDelay = 60000;\n'
+    '    unsigned markFb = 0;\n'
+    '    if (PE_parse_boot_argn("boot-fastboot", &markFb, sizeof markFb) && markFb) {\n'
+    '        char pbuf[200] = {}, mbuf[80] = {};\n'
+    '        int prc = boot_reset_probe(pbuf, sizeof pbuf);\n'
+    '        int mrc = (prc == 0) ? boot_reset_mark_bootloader(mbuf, sizeof mbuf) : -1;\n'
+    '        IOLog("[YUDI-FASTBOOT] probe=%d (%s) mark=%d (%s)\\n", prc, pbuf, mrc, mbuf);\n'
+    '    }\n'
+    '    IOSleep(usbDelay);\n',
+    1
+)
 usb_probe_old = '                qcom_dwc3_publish();\n'
 usb_probe_new = (
     '                qcom_dwc3_publish();\n'
