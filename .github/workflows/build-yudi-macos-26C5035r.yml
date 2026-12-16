@@ -75,6 +75,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
+          ref: 07ea3ea978843d57f1a050a83e23a1d272442c71
           path: UniXNU-sheng
 
       - name: Install macOS kernel build dependencies
