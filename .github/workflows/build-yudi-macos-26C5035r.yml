@@ -487,6 +487,26 @@ jobs:
       - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
         working-directory: UniXNU
         run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          prof = Path("profiles/os/macos-27.3-26C5035r/profile.toml")
+          ptxt = prof.read_text()
+          anchor = '"com.apple.driver.AppleUSBDeviceMux",'
+          extra = (
+              '"com.apple.driver.AppleUSBDeviceMux", '
+              '"com.apple.driver.usb.networking", '
+              '"com.apple.driver.AppleUSBDeviceNCM", '
+              '"com.apple.driver.usb.cdc", '
+              '"com.apple.driver.usb.cdc.ncm", '
+              '"com.apple.driver.usb.cdc.ecm", '
+              '"com.apple.driver.usb.ethernet.asix", '
+              '"com.apple.driver.usb.realtek8153patcher",'
+          )
+          assert anchor in ptxt, "profile.toml missing AppleUSBDeviceMux root"
+          if '"com.apple.driver.AppleUSBDeviceNCM"' not in ptxt:
+              prof.write_text(ptxt.replace(anchor, extra, 1))
+              print("Patched macOS 27.3 profile.toml with USB NCM & Ethernet roots")
+          PY
           ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
           ./unixnu fetch --os macos-27
           python3 - <<'PY'

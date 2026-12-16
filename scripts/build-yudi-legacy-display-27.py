@@ -869,6 +869,8 @@ dwc_repls = [
      'constexpr unsigned kOwnedTcs = 4;'),
     ('            {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};',
      '            {"ldob5", 880}, {"ldoc10", 1200}, {"smpb10", 1800}, {"ldob2", 3075}};'),
+    ('            send(res.address + 8, 7);',
+     '            if (rails[i].name[0] != \'s\') send(res.address + 8, 4);'),
     ('        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res)) {\n'
      '            uint32_t vote = 0x400;\n'
      '            if (res.level_count >= 3 && (res.levels[0] | (uint32_t)res.levels[1] << 16) && res.levels[2]) {\n'
@@ -889,6 +891,22 @@ dwc_repls = [
      '            send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote);\n'
      '            native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;\n'
      '        }'),
+    ('bool gdsc(uint32_t offset, unsigned statIndex) {\n'
+     '    volatile uint32_t *reg = gGcc.va + offset / 4;\n'
+     '    if (!sm8550_gcc_update32(reg, 1u, 1u << 11)) return false;   // SW_COLLAPSE off, RETAIN_FF_ENABLE on\n'
+     '    const bool ok = waitBits(reg, 0x80000000u, 0x80000000u, 100);\n'
+     '    native_usb_stats[statIndex] = *reg;\n'
+     '    return ok;\n'
+     '}',
+     'bool gdsc(uint32_t offset, unsigned statIndex) {\n'
+     '    volatile uint32_t *reg = gGcc.va + offset / 4;\n'
+     '    const uint32_t cur = *reg;\n'
+     '    if (cur & 0x80000000u) { native_usb_stats[statIndex] = cur; return true; }\n'
+     '    if (!sm8550_gcc_update32(reg, 1u, 1u << 11)) return false;\n'
+     '    const bool ok = waitBits(reg, 0x80000000u, 0x80000000u, 100);\n'
+     '    native_usb_stats[statIndex] = *reg;\n'
+     '    return ok;\n'
+     '}'),
     ('    return waitBits(reg, 0x80000000u, 0, 100);',
      '    for (unsigned i = 0; i < 1000; ++i) { const uint32_t v = *reg; if (!(v & 0x80000000u) || (v & 2u)) return true; IODelay(100); } return false;'),
     ('bool clocksAndResets() {\n'
@@ -907,14 +925,23 @@ dwc_repls = [
      '    return true;\n'
      '}',
      'bool clocksAndResets() {\n'
-     '    // gcc-sm8450.c: USB30_PRIM_BCR 0x49000, QUSB2PHY_PRIM_BCR 0x22000, USB_PHY_CFG_AHB2PHY_BCR 0x7a000.\n'
-     '    volatile uint32_t *core = gGcc.va + 0x49000 / 4, *phy = gGcc.va + 0x22000 / 4;\n'
-     '    *core = *core | 1u; barrier(); IODelay(20);\n'
-     '    *core = *core & ~1u; barrier();\n'
-     '    if (!rcg(0x49028, 1u << 8 | 5u) || !rcg(0x49040, 0)) return false;\n'
+     '    // gcc-sm8450.c: USB30_PRIM_BCR 0x49000, QUSB2PHY_PRIM_BCR 0x22000.\n'
+     '    unsigned wantReset = 0;\n'
+     '    PE_parse_boot_argn("usb-reset", &wantReset, sizeof wantReset);\n'
+     '    const bool masterRunning = (gGcc.va[0x49018 / 4] & 0x80000000u) == 0;\n'
+     '    if (wantReset || !masterRunning) {\n'
+     '        volatile uint32_t *core = gGcc.va + 0x49000 / 4, *phy = gGcc.va + 0x22000 / 4;\n'
+     '        *core = *core | 1u; barrier(); IODelay(20);\n'
+     '        *core = *core & ~1u; barrier();\n'
+     '        if (!rcg(0x49028, 1u << 8 | 5u) || !rcg(0x49040, 0)) return false;\n'
+     '        if (!branch(0x49088) || !branch(0x49018) || !branch(0x49084) || !branch(0x49020) || !branch(0x49024) || !branch(0x9c00c)) return false;\n'
+     '        *phy = *phy | 1u; barrier(); IODelay(150);\n'
+     '        *phy = *phy & ~1u; barrier();\n'
+     '        return true;\n'
+     '    }\n'
+     '    // Keep ABL working USB/PHY state intact; only ensure branches are unhalted.\n'
      '    if (!branch(0x49088) || !branch(0x49018) || !branch(0x49084) || !branch(0x49020) || !branch(0x49024) || !branch(0x9c00c)) return false;\n'
-     '    *phy = *phy | 1u; barrier(); IODelay(150);\n'
-     '    *phy = *phy & ~1u; barrier();\n'
+     '    IOLog("[YUDI-USB] kept ABL clocks (master=0x%x)\\n", gGcc.va[0x49018 / 4]);\n'
      '    return true;\n'
      '}'),
     ('bool repeater(bool init, bool host) {\n'
@@ -995,6 +1022,13 @@ dwc_repls = [
      '        if (se5.map) se5.map->release(); if (tlmm.map) tlmm.map->release(); return false;\n'
      '    }\n'
      '    sm8550_gcc_update32(gGcc.va + 0x62008 / 4, 0, (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15));\n'
+     '    static const uint32_t qupCbcrs[5] = {0x27004u, 0x27008u, 0x33000u, 0x3300cu, 0x27610u};\n'
+     '    for (uint32_t cb : qupCbcrs) {\n'
+     '        if (!waitBits(gGcc.va + cb / 4, 0x80000000u, 0u, 20)) {\n'
+     '            IOLog("[YUDI-USB] SE5 CBCR 0x%x still off=0x%x\\n", cb, gGcc.va[cb / 4]);\n'
+     '            se5.map->release(); tlmm.map->release(); return false;\n'
+     '        }\n'
+     '    }\n'
      '    for (unsigned i = 0; i < 200 && (se5.va[0x40 / 4] & 3u); ++i) IOSleep(1);\n'
      '    const unsigned pins[2] = {206u, 207u};\n'
      '    for (unsigned p : pins) {\n'
@@ -1048,6 +1082,17 @@ dwc_repls = [
      '        barrier();\n'
      '    }\n'
      '}'),
+    ('    AppsSmmuLock guard;\n'
+     '    if (!guard.ready()) return false;',
+     '    // Wait up to 200 ms for ShengUfs / shared apps-smmu lock instead of failing on 1 ms try-lock contention.\n'
+     '    bool smmuLocked = false;\n'
+     '    for (unsigned w = 0; w < 200 && !smmuLocked; ++w) {\n'
+     '        if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { smmuLocked = true; break; }\n'
+     '        if (sm8550_apps_smmu_lock()) { smmuLocked = true; break; }\n'
+     '        IOSleep(1);\n'
+     '    }\n'
+     '    if (!smmuLocked) { IOLog("[YUDI-USB] smmu lock timeout\\n"); return false; }\n'
+     '    struct SmmuUnlocker { ~SmmuUnlocker() { if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock(); } } guard;'),
     ('    if (groups > 128) groups = 128;',
      '    if (groups > 120) groups = 120;'),
     ('        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {IOLog("qcom-dwc3: stream already mapped %x %x\\n", smr, s2cr); return false;}',
@@ -1091,7 +1136,12 @@ dwc_repls = [
      '        !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); IOLog("[YUDI-USB] map fail\\n"); return false;}\n'
      '    gScratch.va += (kQscratch & 0xfff) / 4;\n'
      '    stage(2);\n'
-     '    if (!powerRails()) {stage(-2); IOLog("[YUDI-USB] rails fail 0x%x\\n", native_usb_stats[9]); return false;}\n'
+     '    unsigned wantRails = 0; PE_parse_boot_argn("usb-rails", &wantRails, sizeof wantRails);\n'
+     '    if (wantRails) {\n'
+     '        if (!powerRails()) {stage(-2); IOLog("[YUDI-USB] rails fail 0x%x\\n", native_usb_stats[9]); return false;}\n'
+     '    } else {\n'
+     '        IOLog("[YUDI-USB] keeping ABL rails (usb-rails=0)\\n");\n'
+     '    }\n'
      '    stage(3);\n'
      '    if (!gdsc(0x49004, 5)) {stage(-3); IOLog("[YUDI-USB] gdsc fail 0x%x\\n", native_usb_stats[5]); return false;}\n'
      '    stage(4);\n'
@@ -1099,14 +1149,29 @@ dwc_repls = [
      '    stage(5);\n'
      '    if (!smmuIdentity()) {stage(-5); IOLog("[YUDI-USB] smmu fail\\n"); return false;}\n'
      '    stage(6);\n'
-     '    if (!repeater(true, false)) {stage(-6); IOLog("[YUDI-USB] repeater fail\\n"); return false;}\n'
-     '    stage(7);\n'
-     '    phyInit();\n'
-     '    IOSleep(2);\n'
-     '    gSuperSpeed = false;\n'
-     '    selectUtmiClock();'),
+     '    unsigned wantPhy = 0; PE_parse_boot_argn("usb-phy-init", &wantPhy, sizeof wantPhy);\n'
+     '    if (wantPhy) {\n'
+     '        if (!repeater(true, false)) {stage(-6); IOLog("[YUDI-USB] repeater fail\\n"); return false;}\n'
+     '        stage(7);\n'
+     '        phyInit();\n'
+     '        IOSleep(2);\n'
+     '        gSuperSpeed = false;\n'
+     '        selectUtmiClock();\n'
+     '    } else {\n'
+     '        IOLog("[YUDI-USB] keeping ABL repeater+PHY (usb-phy-init=0)\\n");\n'
+     '        stage(7);\n'
+     '        gSuperSpeed = false;\n'
+     '        unsigned wantUtmi = 0; PE_parse_boot_argn("usb-utmi", &wantUtmi, sizeof wantUtmi);\n'
+     '        if (wantUtmi || !(gScratch.va[0x8 / 4] & 1u)) selectUtmiClock();\n'
+     '    }'),
+    ('        nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);',
+     '        unsigned usbCfg = 0; PE_parse_boot_argn("usb-cfg", &usbCfg, sizeof usbCfg);\n'
+     '        if (usbCfg == 1) nub->setProperty("configuration-string", (void *)"AppleUSBNCM", 12);\n'
+     '        else nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);'),
     ('    stage(9);\n    return true;',
-     '    stage(9);\n    IOLog("[YUDI-USB] bringUp OK id=0x%x smmu=0x%x rep=0x%x\\n", id, native_usb_stats[7], native_usb_stats[8]);\n    return true;'),
+     '    stage(9);\n    IOLog("[YUDI-USB] bringUp OK id=0x%x smmu=0x%x rep=0x%x gdsc=0x%x\\n", id, native_usb_stats[7], native_usb_stats[8], native_usb_stats[5]);\n    return true;'),
+    ('    repeater(false, role == kRoleHost);',
+     '    { unsigned wp = 0; if (PE_parse_boot_argn("usb-phy-init", &wp, sizeof wp) && wp) repeater(false, role == kRoleHost); }'),
     ('void followOrientation() {',
      'void followOrientation() { return;'),
     # Staged bring-up gate (yudi): usb-stop=N panics when stage N is reached, and at any failing (negative) stage, so the panic screen
@@ -1170,7 +1235,26 @@ dwc_src.write_text(dwc_txt)
 
 usb_flags = ('-I', str(USB_OUT), '-I', str(USB_SRC), '-I', str(KITS), '-Wno-unused-function', '-Wno-unused-const-variable')
 compile_cpp(dwc_src, USB_OUT / 'QcomDwc3.o', usb_flags)
-compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
+usb_probe_src = USB_OUT / 'UsbProbe.cpp'
+usb_probe_txt = (KITS / 'UsbProbe.cpp').read_text()
+usb_probe_old = '                qcom_dwc3_publish();\n'
+usb_probe_new = (
+    '                qcom_dwc3_publish();\n'
+    '                IOLog("[YUDI-USB] stats st=%d id=0x%x gdsc=0x%x smmu=0x%x kext=0x%x start=%u pwr=%u dsts=0x%x dcfg=0x%x gctl=0x%x host=0x%x\\n",\n'
+    '                      (int)native_usb_stats[0], native_usb_stats[1], native_usb_stats[5], native_usb_stats[7],\n'
+    '                      native_usb_stats[21], native_usb_stats[19], native_usb_stats[20], native_usb_stats[15],\n'
+    '                      native_usb_stats[16], native_usb_stats[17], native_usb_stats[46]);\n'
+)
+require(usb_probe_old in usb_probe_txt, 'UsbProbe.cpp missing qcom_dwc3_publish')
+usb_probe_txt = usb_probe_txt.replace(usb_probe_old, usb_probe_new, 1)
+usb_probe_txt = usb_probe_txt.replace(
+    'if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {native_usb_stats[0] = (uint32_t)-9; thread_terminate(current_thread());}',
+    'IOLog("[YUDI-USB] AppleUSBXDCI load=0x%x\\n", (unsigned)loaded);\n'
+    '        if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {native_usb_stats[0] = (uint32_t)-9; thread_terminate(current_thread());}',
+    1
+)
+usb_probe_src.write_text(usb_probe_txt)
+compile_cpp(usb_probe_src, USB_OUT / 'UsbProbe.o', usb_flags)
 
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
