@@ -1231,6 +1231,55 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      USB_OUT / 'QcomDwc3.o', usb_late])
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} verified')
 
+# 3g. SM8475 (yudi) 3-Cluster EPSS CPU Frequency Governor + L3 DCVS (4xA510 + 3xA710 + 1xX2)
+CF_OUT = OUT / 'yudi-cpufreq'
+CF_OUT.mkdir(parents=True, exist_ok=True)
+cf_src = CF_OUT / 'CpuFreqProbe.cpp'
+cf_txt = (KITS / 'CpuFreqProbe.cpp').read_text()
+cf_repls = [
+    ('constexpr unsigned kDomainCpus[3] = {3, 4, 1};',
+     'constexpr unsigned kDomainCpus[3] = {4, 3, 1};'),
+    ('constexpr unsigned kRscSharedTcs = 2u; // Shared with AudioProbe/VideoProbe via AppsSmmuLock',
+     'constexpr unsigned kRscSharedTcs = 4u; // SM8475 ACTIVE TCS 4 (TCS 2 is WAKE on CapeP)'),
+    ('constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;',
+     'constexpr uint64_t kCmdDbBase = 0x80860000ULL, kCmdDbSize = 0x20000ULL;'),
+    ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};',
+     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7};'),
+    ('constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};',
+     'constexpr int kCpuDomain[] = {0, 0, 0, 0, 1, 1, 1, 2};'),
+    ('bool gMemBcmEnabled = true;',
+     'bool gMemBcmEnabled = false;'),
+    ('unsigned gGoldShedMode = 1u;',
+     'unsigned gGoldShedMode = 0u;'),
+    ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
+     '        for (unsigned c = 4; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;'),
+    ('            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {',
+     '            if (!w.va || !((rd32(w.va, kRegEnable) & 1) || (rd32(w.va, kRegDomainState) & 0xff))) {'),
+    ('                ready[d] = true;\n            }',
+     '                ready[d] = true;\n'
+     '                IOLog("[YUDI-CPUFREQ] d%u ready en=%u pre=%uMHz min=%uMHz max=%uMHz boost=%uMHz\\n",\n'
+     '                      d, rd32(w.va, kRegEnable) & 1, w.preKHz / 1000, l.khz[0] / 1000, l.khz[l.count - 1] / 1000,\n'
+     '                      l.hasBoost ? l.boostKHz / 1000 : 0);\n            }'),
+    ('        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();',
+     '        if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
+    ('    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};',
+     '    const char *const cpus[] = {"0-3", "4-6", "7"}, *const cores[] = {"A510/E", "A710/M", "X2/P"};'),
+    ('        if (w.va && wanted && w.voted < 0 && (rd32(w.va, kRegEnable) & 1)) voteDomain(d);',
+     '        if (w.va && wanted && w.voted < 0 && ((rd32(w.va, kRegEnable) & 1) || (rd32(w.va, kRegDomainState) & 0xff))) voteDomain(d);'),
+    ('    if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();',
+     '    if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
+    ('            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);',
+     '            snapshotDomain(d, gDomain[d].va && ((rd32(gDomain[d].va, kRegEnable) & 1) || (rd32(gDomain[d].va, kRegDomainState) & 0xff)), false, 0);'),
+    ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
+     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
+]
+for old, new in cf_repls:
+    require(old in cf_txt, f'CpuFreqProbe.cpp missing: {old[:80]}')
+    cf_txt = cf_txt.replace(old, new, 1)
+cf_src.write_text(cf_txt)
+compile_cpp(cf_src, CF_OUT / 'CpuFreqProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
+print('CpuFreq: compiled SM8475 3-cluster EPSS governor (4xA510 + 3xA710 + 1xX2) + L3 DCVS')
+
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -1244,7 +1293,8 @@ run(['xcrun', 'ar', 'rcs', archive,
      hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', HID_OUT / 'NvtFirmware.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', bl_late,
-     USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o'])
+     USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o',
+     CF_OUT / 'CpuFreqProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

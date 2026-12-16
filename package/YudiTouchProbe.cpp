@@ -778,6 +778,7 @@ void touchThread(void *, wait_result_t) {
     uint8_t pt[kNvtPointLen];
     uint32_t seenIrq = gTouchIrqEvents;
     bool prevDown = false;
+    unsigned idleLoops = 0;
     for (;;) {
         if (irqArmed) {
             uint64_t deadline = 0;
@@ -787,7 +788,8 @@ void touchThread(void *, wait_result_t) {
             else thread_block(THREAD_CONTINUE_NULL);
             seenIrq = gTouchIrqEvents;
         } else {
-            IOSleep(8);
+            // Adaptive polling: 8 ms (~125 Hz) while active or within ~1.2 s of last touch, 16 ms (~62 Hz) when idle.
+            IOSleep((prevDown || idleLoops < 150u) ? 8u : 16u);
         }
         if (!nvtRead(kNvtEventBuf, pt, sizeof(pt))) continue;
         native_touch_frames = native_touch_frames + 1;
@@ -795,6 +797,7 @@ void touchThread(void *, wait_result_t) {
         for (int i = 0; i < 6; ++i) esd = esd && (pt[i] == 0x77);
         if (esd) {
             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; }
+            idleLoops = 0;
             IOLog("[YUDI-TOUCH] ESD recovery -> redownloading fw\n");
             if (imageDownload(native_touch_firmware, native_touch_firmware_size)) afterBoot();
             continue;
@@ -828,6 +831,9 @@ void touchThread(void *, wait_result_t) {
             native_touch_valid = native_touch_valid + 1;
             publishFingers(count, ids, xs, ys);
             prevDown = count > 0;
+            idleLoops = 0;
+        } else if (idleLoops < 1000u) {
+            ++idleLoops;
         }
     }
 }
