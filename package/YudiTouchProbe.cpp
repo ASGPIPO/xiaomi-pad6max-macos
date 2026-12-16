@@ -188,6 +188,8 @@ unsigned gPartCount;
 bool gImageCascadeHeader;
 uint32_t gSpanX = 18000, gSpanY = 28800; // portrait short=18000, long=28800
 uint32_t gRot = 1;                        // 1: landscape X=raw_y (0..28799), Y=17999-raw_x (0..17999)
+int32_t gOffX = 0, gOffY = 0;             // optional pixel offsets (touch-x-off / touch-y-off)
+uint32_t gScaleX = 1000, gScaleY = 1000;  // optional per-mille scales (touch-x-scale / touch-y-scale)
 uint8_t *gTxBuf, *gRxBuf;
 
 void (*volatile gTouchSink)(void *);
@@ -727,6 +729,12 @@ void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("touch-hz", &hz, sizeof(hz));
     if (hz < 100000u || hz > 9600000u) hz = 9600000u;
     PE_parse_boot_argn("touch-rot", &gRot, sizeof(gRot));
+    PE_parse_boot_argn("touch-x-off", &gOffX, sizeof(gOffX));
+    PE_parse_boot_argn("touch-y-off", &gOffY, sizeof(gOffY));
+    PE_parse_boot_argn("touch-x-scale", &gScaleX, sizeof(gScaleX));
+    PE_parse_boot_argn("touch-y-scale", &gScaleY, sizeof(gScaleY));
+    if (gScaleX < 500u || gScaleX > 1500u) gScaleX = 1000u;
+    if (gScaleY < 500u || gScaleY > 1500u) gScaleY = 1000u;
 
     gTxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
     gRxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
@@ -821,6 +829,18 @@ void touchThread(void *, wait_result_t) {
             case 1: outX = (int)sy;            outY = (int)(17999u - sx); break; // matches yudi Linux nt36xxx.c
             case 2: outX = (int)(28799u - sy); outY = (int)sx;            break;
             default: outX = (int)(28799u - sy); outY = (int)(17999u - sx); break;
+            }
+            if (gScaleX != 1000u || gOffX != 0) {
+                int64_t cx = ((int64_t)outX * (int64_t)gScaleX) / 1000 + (int64_t)gOffX * 10;
+                if (cx < 0) cx = 0;
+                if (cx > 28799) cx = 28799;
+                outX = (int)cx;
+            }
+            if (gScaleY != 1000u || gOffY != 0) {
+                int64_t cy = ((int64_t)outY * (int64_t)gScaleY) / 1000 + (int64_t)gOffY * 10;
+                if (cy < 0) cy = 0;
+                if (cy > 17999) cy = 17999;
+                outY = (int)cy;
             }
             ids[count] = (int)(id - 1);
             xs[count] = outX;
