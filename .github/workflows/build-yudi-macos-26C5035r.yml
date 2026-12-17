@@ -578,6 +578,9 @@ jobs:
           assert ufs_files and smmu_files, f"ShengUfs not found: ufs={ufs_files} smmu={smmu_files}"
           for native_ufs in ufs_files:
               txt = native_ufs.read_text()
+              if "gDpuAttrs" in txt:
+                  print(f"Already patched {native_ufs} (from cache)")
+                  continue
               txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
               txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")
               # SM8475 (yudi): apps-smmu has 120 SMRs (120..127 are TZ-protected) and MDSS unsec display SID is 0x2800 (mask 0x402).
