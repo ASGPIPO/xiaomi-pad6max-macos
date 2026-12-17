@@ -773,10 +773,11 @@ kbp_repls = [
      '    kb->service.seen = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);\n'
      '    (void)control(WN8030_CMD_KEYBOARD_POWER, 1);\n'
      '    (void)control(WN8030_CMD_TOUCHPAD, 1);\n'
-     '    unsigned forceAtt = 0;\n'
-     '    if (PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt) && forceAtt) attachCover();\n'
      '    return true;\n'
      '}'),
+    ('    stage(7);\n    publishLid(kb->lid, kb->lid);',
+     '    stage(7);\n    publishLid(kb->lid, kb->lid);\n'
+     '    { unsigned forceAtt = 0; if (PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt) && forceAtt && !kb->attached) attachCover(); }'),
     ('void publishLid(bool closed, bool changed) {\n'
      '    __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);\n'
      '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
