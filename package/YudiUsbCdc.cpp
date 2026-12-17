@@ -65,6 +65,8 @@ extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+size_t yudi_backlight_info(char *, size_t) __attribute__((weak_import));
+int yudi_backlight_set(uint32_t, int) __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -590,7 +592,7 @@ static int parseIntList(const char *s, int32_t *out, int maxN) {
 static void handleConsoleCmd(const char *cmd) {
     char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | backlight [kick|<0..2047>] | dmesg | reboot fastboot | reboot fastboot now\r\n");
     } else if (!strcmp(cmd, "stats")) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
@@ -732,6 +734,38 @@ static void handleConsoleCmd(const char *cmd) {
                      native_legacy_direct[0], native_legacy_direct[1], native_legacy_direct[2],
                      native_legacy_direct[7], native_legacy_direct[3], native_legacy_direct[9]);
             conPrint(buf);
+        }
+    } else if (!strcmp(cmd, "backlight")) {
+        static char blbuf[1024];
+        if (yudi_backlight_info) {
+            blbuf[0] = 0;
+            (void)yudi_backlight_info(blbuf, sizeof(blbuf));
+            conPrint(blbuf);
+        } else {
+            conPrint("backlight: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "backlight kick")) {
+        if (yudi_backlight_set) {
+            const int rc = yudi_backlight_set(0xffffffffu, 1);
+            snprintf(buf, sizeof(buf), "backlight kick rc=%d\r\n", rc);
+            conPrint(buf);
+            if (yudi_backlight_info) {
+                static char blbuf[1024];
+                blbuf[0] = 0;
+                (void)yudi_backlight_info(blbuf, sizeof(blbuf));
+                conPrint(blbuf);
+            }
+        } else {
+            conPrint("backlight: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "backlight ", 10)) {
+        int32_t lv = 0;
+        if (yudi_backlight_set && parseIntList(cmd + 10, &lv, 1) == 1 && lv >= 0 && lv <= 2047) {
+            const int rc = yudi_backlight_set(static_cast<uint32_t>(lv), 0);
+            snprintf(buf, sizeof(buf), "backlight set=%d rc=%d\r\n", lv, rc);
+            conPrint(buf);
+        } else {
+            conPrint("usage: backlight [kick|<0..2047>]\r\n");
         }
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;

@@ -1164,20 +1164,31 @@ print(f'HID+Touch+Buttons: {len(hid_bindings)} IOHIDDevice bindings, NT36532 fw=
 BL_OUT = OUT / 'yudi-backlight'
 BL_OUT.mkdir(parents=True, exist_ok=True)
 compile_c(KITS / 'GeniI2c.c', BL_OUT / 'GeniI2c.o')
-compile_cpp(KITS / 'BacklightProbe.cpp', BL_OUT / 'BacklightProbe.o', ('-I', str(KITS)))
+compile_cpp(KITS / 'BacklightProbe.cpp', BL_OUT / 'BacklightProbe.o', ('-I', str(KITS), '-mgeneral-regs-only'))
 
 bl_src = BL_OUT / 'AppleARMBacklight.cpp'
 bl_txt = (KITS / 'AppleARMBacklight.cpp').read_text()
 bl_repls = [
+    ('#include <libkern/c++/OSSymbol.h>',
+     '#include <libkern/c++/OSSymbol.h>\n#include <libkern/libkern.h>'),
     ('extern "C" {extern volatile int32_t native_backlight_stats[16];}',
      'extern "C" {extern volatile int32_t native_backlight_stats[16];}\n'
      'extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));\n'
      'static volatile uint32_t gSe5External;\n'
      'class ShengBacklight;\n'
-     'static ShengBacklight *volatile gSe5Owner;'),
+     'static ShengBacklight *volatile gSe5Owner;\n'
+     'static const uint8_t kKtzRegs[7] = {0x02u, 0x03u, 0x04u, 0x05u, 0x08u, 0x09u, 0x0fu};\n'
+     'static uint8_t gBootRegs[2][7];\n'
+     'static uint8_t gBootRegsOk[2];\n'
+     'static uint32_t gBlDiag[8];'),
+    ('Window gGcc, gSe[2];',
+     'Window gGcc, gSe[2], gTlmm;\nconstexpr uint64_t kTlmm = 0x0f100000ULL;'),
     ('void seIrq(void *context) {\n    const unsigned index = (unsigned)(uintptr_t)context;',
      'void seIrq(void *context) {\n    const unsigned index = (unsigned)(uintptr_t)context;\n'
-     '    if (index == 1 && __atomic_load_n(&gSe5External, __ATOMIC_ACQUIRE)) return;'),
+     '    if (index == 1 && __atomic_load_n(&gSe5External, __ATOMIC_ACQUIRE)) return;\n'
+     '    const uint32_t sSt = rd(gSe[index].va, 0x640u);\n'
+     '    if (sSt) wr(gSe[index].va, 0x648u, sSt);\n'
+     '    if (native_backlight_request[4] > 50000 && armcpu_spi_mask) { armcpu_spi_mask(32 + kSpi[index], true); return; }'),
     ('constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;',
      'constexpr uint64_t kGcc = 0x100000, kSeA = 0x984000, kSeB = 0x994000;'),
     ('constexpr uint32_t kSpi[2] = {354, 466};',
@@ -1187,27 +1198,47 @@ bl_repls = [
     ('constexpr uint32_t kVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 23) | (1u << 7) | (1u << 8) | (1u << 12);',
      'constexpr uint32_t kVoteBits = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 11) | (1u << 15);'),
     ('constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x23140, 0x23144, 0x1703c};',
-     'constexpr uint32_t kHalt[] = {0x3300c, 0x33000, 0x27004, 0x27008, 0x27140, 0x27610};'),
-    ('if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000))',
-     'if (!mapWindow(gGcc, kGcc, 0x70000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000))'),
+     'constexpr uint32_t kHalt[] = {0x3300c, 0x33000, 0x27004, 0x27008};'),
+    ('    static void attachFired(OSObject *owner, IOTimerEventSource *sender) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()\n'
+     '        if (!self || self->irqMode) return;',
+     '    static void attachFired(OSObject *owner, IOTimerEventSource *sender) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()\n'
+     '        if (!self || self->irqMode) return;\n'
+     '        unsigned useIrq = 0;\n'
+     '        PE_parse_boot_argn("backlight-irq", &useIrq, sizeof useIrq);\n'
+     '        if (!useIrq) { native_backlight_stats[12] = 0; return; }'),
+    ('    static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()\n'
+     '        if (!self) return kIOReturnBadArgument;\n'
+     '        self->kick(0); self->kick(1);\n'
+     '        if (!self->published && self->engine[0].started && self->engine[1].started) self->publishFirst();\n'
+     '        self->armTick();\n'
+     '        self->attachTimer->setTimeoutMS(1);\n'
+     '        return kIOReturnSuccess;\n'
+     '    }',
+     '    static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()\n'
+     '        if (!self) return kIOReturnBadArgument;\n'
+     '        self->snapshotBootRegs();\n'
+     '        self->kick(0); self->kick(1);\n'
+     '        if (!self->published && self->engine[0].started && self->engine[1].started) self->publishFirst();\n'
+     '        self->armTick();\n'
+     '        unsigned useIrq = 0;\n'
+     '        PE_parse_boot_argn("backlight-irq", &useIrq, sizeof useIrq);\n'
+     '        if (useIrq) self->attachTimer->setTimeoutMS(1);\n'
+     '        return kIOReturnSuccess;\n'
+     '    }'),
     ('        loop->runAction(&ShengBacklight::begin, this);\n        return true;\n    }',
      '        __atomic_store_n(&gSe5Owner, this, __ATOMIC_RELEASE);\n'
      '        loop->runAction(&ShengBacklight::begin, this);\n'
      '        return true;\n    }\n'
-     '    struct Se5Req { uint8_t addr, reg, val; int isRead; uint8_t *out; int rc; };\n'
-     '    static IOReturn se5ExternalAction(OSObject *owner, void *arg0, void *, void *, void *) {\n'
-     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);\n'
-     '        Se5Req *req = static_cast<Se5Req *>(arg0);\n'
-     '        if (!self || !req || !gSe[1].va) { if (req) req->rc = -1; return kIOReturnSuccess; }\n'
-     '        for (unsigned w = 0; w < 30 && geni_i2c_busy(&self->engine[1].bus); ++w) { self->service(); IOSleep(1); }\n'
-     '        __atomic_store_n(&gSe5External, 1u, __ATOMIC_RELEASE);\n'
-     '        if (self->irqMode && armcpu_spi_mask) armcpu_spi_mask(32 + kSpi[1], true);\n'
-     '        __asm__ volatile("dsb sy" ::: "memory");\n'
-     '        volatile uint32_t *se = gSe[1].va;\n'
+     '    static bool polledXfer(volatile uint32_t *se, uint8_t addr, uint8_t reg, uint8_t val, bool isRead, uint8_t *out) {\n'
+     '        if (!se) return false;\n'
      '        const GeniIo io = {ioRead, ioWrite, (void *)se};\n'
      '        GeniI2c tmp = {}; uint32_t cfg = 0;\n'
-     '        bool ok = geni_i2c_prepare(&tmp, &io, req->addr, &cfg) == 0;\n'
-     '        if (ok) ok = (req->isRead ? geni_i2c_start_read(&tmp, req->reg) : geni_i2c_start_write(&tmp, req->reg, req->val)) == 0;\n'
+     '        bool ok = geni_i2c_prepare(&tmp, &io, addr, &cfg) == 0;\n'
+     '        if (ok) ok = (isRead ? geni_i2c_start_read(&tmp, reg) : geni_i2c_start_write(&tmp, reg, val)) == 0;\n'
      '        for (unsigned step = 0; ok && step < 3; ++step) {\n'
      '            bool done = false;\n'
      '            for (unsigned i = 0; i < 2500; ++i) {\n'
@@ -1224,9 +1255,48 @@ bl_repls = [
      '            if (done) break;\n'
      '            if (!ok || geni_i2c_timeout(&tmp) != GeniPending) { ok = false; break; }\n'
      '        }\n'
-     '        if (ok && req->isRead && req->out) *req->out = tmp.data;\n'
-     '        if (self->engine[1].usable) { (void)geni_i2c_prepare(&self->engine[1].bus, &io, kAddress, &cfg); }\n'
+     '        if (ok && isRead && out) *out = tmp.data;\n'
      '        wr(se, GENI_M_IRQ_CLEAR, 0xffffffffu);\n'
+     '        return ok;\n'
+     '    }\n'
+     '    void restoreEngine(unsigned idx) {\n'
+     '        if (idx >= 2 || !engine[idx].usable || !gSe[idx].va) return;\n'
+     '        const GeniIo io = {ioRead, ioWrite, (void *)gSe[idx].va};\n'
+     '        uint32_t cfg = 0;\n'
+     '        (void)geni_i2c_prepare(&engine[idx].bus, &io, kAddress, &cfg);\n'
+     '        wr(gSe[idx].va, GENI_M_IRQ_CLEAR, 0xffffffffu);\n'
+     '    }\n'
+     '    void waitIdle(unsigned idx) {\n'
+     '        for (unsigned w = 0; w < 30 && geni_i2c_busy(&engine[idx].bus); ++w) { service(); IOSleep(1); }\n'
+     '    }\n'
+     '    void snapshotBootRegs() {\n'
+     '        for (unsigned idx = 0; idx < 2; ++idx) {\n'
+     '            gBootRegsOk[idx] = 0;\n'
+     '            if (!engine[idx].usable || !gSe[idx].va) continue;\n'
+     '            unsigned okCnt = 0;\n'
+     '            for (unsigned r = 0; r < 7; ++r) {\n'
+     '                uint8_t v = 0;\n'
+     '                if (polledXfer(gSe[idx].va, kAddress, kKtzRegs[r], 0, true, &v)) { gBootRegs[idx][r] = v; ++okCnt; }\n'
+     '                else gBootRegs[idx][r] = 0xffu;\n'
+     '            }\n'
+     '            gBootRegsOk[idx] = (uint8_t)okCnt;\n'
+     '            restoreEngine(idx);\n'
+     '        }\n'
+     '        IOLog("[YUDI-BL] boot a(%u)=[%02x %02x %02x %02x %02x %02x %02x] b(%u)=[%02x %02x %02x %02x %02x %02x %02x]\\n",\n'
+     '              gBootRegsOk[0], gBootRegs[0][0], gBootRegs[0][1], gBootRegs[0][2], gBootRegs[0][3], gBootRegs[0][4], gBootRegs[0][5], gBootRegs[0][6],\n'
+     '              gBootRegsOk[1], gBootRegs[1][0], gBootRegs[1][1], gBootRegs[1][2], gBootRegs[1][3], gBootRegs[1][4], gBootRegs[1][5], gBootRegs[1][6]);\n'
+     '    }\n'
+     '    struct Se5Req { uint8_t addr, reg, val; int isRead; uint8_t *out; int rc; };\n'
+     '    static IOReturn se5ExternalAction(OSObject *owner, void *arg0, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);\n'
+     '        Se5Req *req = static_cast<Se5Req *>(arg0);\n'
+     '        if (!self || !req || !gSe[1].va) { if (req) req->rc = -1; return kIOReturnSuccess; }\n'
+     '        self->waitIdle(1);\n'
+     '        __atomic_store_n(&gSe5External, 1u, __ATOMIC_RELEASE);\n'
+     '        if (self->irqMode && armcpu_spi_mask) armcpu_spi_mask(32 + kSpi[1], true);\n'
+     '        __asm__ volatile("dsb sy" ::: "memory");\n'
+     '        const bool ok = polledXfer(gSe[1].va, req->addr, req->reg, req->val, req->isRead != 0, req->out);\n'
+     '        self->restoreEngine(1);\n'
      '        __atomic_store_n(&gSe5External, 0u, __ATOMIC_RELEASE);\n'
      '        if (self->irqMode && armcpu_spi_mask) armcpu_spi_mask(32 + kSpi[1], false);\n'
      '        req->rc = ok ? 0 : 1;\n'
@@ -1237,52 +1307,212 @@ bl_repls = [
      '        Se5Req req = {addr, reg, val, isRead, out, -1};\n'
      '        loop->runAction(&ShengBacklight::se5ExternalAction, this, &req);\n'
      '        return req.rc;\n'
+     '    }\n'
+     '    struct DumpReq { uint8_t live[2][7]; uint8_t ok[2]; };\n'
+     '    static IOReturn dumpAction(OSObject *owner, void *arg0, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);\n'
+     '        DumpReq *req = static_cast<DumpReq *>(arg0);\n'
+     '        if (!self || !req) return kIOReturnSuccess;\n'
+     '        for (unsigned idx = 0; idx < 2; ++idx) {\n'
+     '            req->ok[idx] = 0;\n'
+     '            if (!self->engine[idx].usable || !gSe[idx].va) continue;\n'
+     '            self->waitIdle(idx);\n'
+     '            unsigned okCnt = 0;\n'
+     '            for (unsigned r = 0; r < 7; ++r) {\n'
+     '                uint8_t v = 0;\n'
+     '                if (polledXfer(gSe[idx].va, kAddress, kKtzRegs[r], 0, true, &v)) { req->live[idx][r] = v; ++okCnt; }\n'
+     '                else req->live[idx][r] = 0xffu;\n'
+     '            }\n'
+     '            req->ok[idx] = (uint8_t)okCnt;\n'
+     '            self->restoreEngine(idx);\n'
+     '        }\n'
+     '        return kIOReturnSuccess;\n'
+     '    }\n'
+     '    void runDump(DumpReq &req) {\n'
+     '        if (loop) loop->runAction(&ShengBacklight::dumpAction, this, &req);\n'
+     '    }\n'
+     '    struct SetReq { uint32_t level; int kickEn; int rc; };\n'
+     '    static IOReturn manualSetAction(OSObject *owner, void *arg0, void *, void *, void *) {\n'
+     '        ShengBacklight *self = static_cast<ShengBacklight *>(owner);\n'
+     '        SetReq *req = static_cast<SetReq *>(arg0);\n'
+     '        if (!self || !req) return kIOReturnSuccess;\n'
+     '        uint32_t lv = req->level;\n'
+     '        if (lv == 0xffffffffu) {\n'
+     '            lv = self->level ? self->level : (native_backlight_stats[3] > 0 ? (uint32_t)native_backlight_stats[3] : (kMaxLevel / 2));\n'
+     '        }\n'
+     '        if (lv > kMaxLevel) lv = kMaxLevel;\n'
+     '        unsigned okChips = 0;\n'
+     '        for (unsigned idx = 0; idx < 2; ++idx) {\n'
+     '            if (!self->engine[idx].usable || !gSe[idx].va) continue;\n'
+     '            self->waitIdle(idx);\n'
+     '            bool ok = true;\n'
+     '            if (req->kickEn) {\n'
+     '                const uint8_t cfg1 = (gBootRegsOk[idx] >= 5 && gBootRegs[idx][0] != 0xffu) ? gBootRegs[idx][0] : 0x00u;\n'
+     '                const uint8_t cfg2 = (gBootRegsOk[idx] >= 5 && gBootRegs[idx][1] != 0xffu) ? gBootRegs[idx][1] : 0x00u;\n'
+     '                const uint8_t blEn = (gBootRegsOk[idx] >= 5 && gBootRegs[idx][4] != 0xffu && gBootRegs[idx][4] != 0) ? gBootRegs[idx][4] : 0x5fu;\n'
+     '                if (cfg1) (void)polledXfer(gSe[idx].va, kAddress, 0x02u, cfg1, false, nullptr);\n'
+     '                if (cfg2) (void)polledXfer(gSe[idx].va, kAddress, 0x03u, cfg2, false, nullptr);\n'
+     '                ok = polledXfer(gSe[idx].va, kAddress, 0x08u, blEn, false, nullptr);\n'
+     '            }\n'
+     '            ok = polledXfer(gSe[idx].va, kAddress, kBrtLsb, (uint8_t)(lv & 7u), false, nullptr) && ok;\n'
+     '            ok = polledXfer(gSe[idx].va, kAddress, kBrtMsb, (uint8_t)((lv >> 3) & 0xffu), false, nullptr) && ok;\n'
+     '            self->restoreEngine(idx);\n'
+     '            if (ok) { self->engine[idx].written = (int32_t)lv; ++okChips; }\n'
+     '        }\n'
+     '        if (okChips) {\n'
+     '            self->level = self->from = self->to = self->target = lv;\n'
+     '            native_backlight_stats[2] = (int32_t)lv;\n'
+     '            if (self->published) self->publish(lv);\n'
+     '        }\n'
+     '        req->rc = okChips ? 0 : -1;\n'
+     '        return kIOReturnSuccess;\n'
+     '    }\n'
+     '    int runManualSet(uint32_t lv, int kickEn) {\n'
+     '        if (!loop) return -1;\n'
+     '        SetReq req = {lv, kickEn, -1};\n'
+     '        loop->runAction(&ShengBacklight::manualSetAction, this, &req);\n'
+     '        return req.rc;\n'
      '    }'),
     ('extern "C" void sheng_backlight_lid(bool closed) {',
      'extern "C" int yudi_se5_i2c_xfer(uint8_t addr, uint8_t reg, uint8_t val, int is_read, uint8_t *out) {\n'
      '    ShengBacklight *owner = __atomic_load_n(&gSe5Owner, __ATOMIC_ACQUIRE);\n'
      '    return owner ? owner->runSe5External(addr, reg, val, is_read, out) : -1;\n'
      '}\n'
+     'extern "C" int yudi_backlight_set(uint32_t level, int kick_en) {\n'
+     '    ShengBacklight *owner = __atomic_load_n(&gSe5Owner, __ATOMIC_ACQUIRE);\n'
+     '    return owner ? owner->runManualSet(level, kick_en) : -1;\n'
+     '}\n'
+     'extern "C" size_t yudi_backlight_info(char *buf, size_t cap) {\n'
+     '    if (!buf || !cap) return 0;\n'
+     '    ShengBacklight *owner = __atomic_load_n(&gSe5Owner, __ATOMIC_ACQUIRE);\n'
+     '    ShengBacklight::DumpReq d = {};\n'
+     '    if (owner) owner->runDump(d);\n'
+     '    uint32_t g6c = 0, g6v = 0, g66c = 0, g66v = 0, g53c = 0, g53v = 0, g20c = 0, g20v = 0, g116c = 0, g116v = 0;\n'
+     '    uint32_t p4 = 0, p5 = 0, p206 = 0, p207 = 0;\n'
+     '    if (gTlmm.va) {\n'
+     '        g6c = rd(gTlmm.va, 6u * 0x1000u); g6v = rd(gTlmm.va, 6u * 0x1000u + 4u);\n'
+     '        g66c = rd(gTlmm.va, 66u * 0x1000u); g66v = rd(gTlmm.va, 66u * 0x1000u + 4u);\n'
+     '        g53c = rd(gTlmm.va, 53u * 0x1000u); g53v = rd(gTlmm.va, 53u * 0x1000u + 4u);\n'
+     '        g20c = rd(gTlmm.va, 20u * 0x1000u); g20v = rd(gTlmm.va, 20u * 0x1000u + 4u);\n'
+     '        g116c = rd(gTlmm.va, 116u * 0x1000u); g116v = rd(gTlmm.va, 116u * 0x1000u + 4u);\n'
+     '        p4 = rd(gTlmm.va, 4u * 0x1000u); p5 = rd(gTlmm.va, 5u * 0x1000u);\n'
+     '        p206 = rd(gTlmm.va, 206u * 0x1000u); p207 = rd(gTlmm.va, 207u * 0x1000u);\n'
+     '    }\n'
+     '    int n = snprintf(buf, cap,\n'
+     '        "bl st=%d req=%d wr=%d rd=(%d,%d) err=%d last=0x%x irq_st=0x%x to=%d done=%d irq_mode=%d lid=%u sleep=%u\\r\\n"\n'
+     '        "bl_diag cbcr=(%x,%x) rcg=(%x,%x) proto=(%x,%x) clk=(%x,%x)\\r\\n"\n'
+     '        "bl_gpio hwen6=(%x,%x) enp66=(%x,%x) enn53=(%x,%x) esd20=(%x,%x) esd116=(%x,%x) i2c=(%x,%x,%x,%x)\\r\\n"\n'
+     '        "bl_boot a(%u)=[02:%02x 03:%02x 04:%02x 05:%02x 08:%02x 09:%02x 0f:%02x] b(%u)=[02:%02x 03:%02x 04:%02x 05:%02x 08:%02x 09:%02x 0f:%02x]\\r\\n"\n'
+     '        "bl_live a(%u)=[02:%02x 03:%02x 04:%02x 05:%02x 08:%02x 09:%02x 0f:%02x] b(%u)=[02:%02x 03:%02x 04:%02x 05:%02x 08:%02x 09:%02x 0f:%02x]\\r\\n",\n'
+     '        native_backlight_stats[0], native_backlight_stats[1], native_backlight_stats[2],\n'
+     '        native_backlight_stats[3], native_backlight_stats[4], native_backlight_stats[5],\n'
+     '        native_backlight_stats[9], native_backlight_stats[6], native_backlight_stats[13],\n'
+     '        native_backlight_stats[15], native_backlight_stats[12],\n'
+     '        __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE), __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE),\n'
+     '        gBlDiag[0], gBlDiag[1], gBlDiag[2], gBlDiag[3], gBlDiag[4], gBlDiag[5], gBlDiag[6], gBlDiag[7],\n'
+     '        g6c, g6v, g66c, g66v, g53c, g53v, g20c, g20v, g116c, g116v, p4, p5, p206, p207,\n'
+     '        gBootRegsOk[0], gBootRegs[0][0], gBootRegs[0][1], gBootRegs[0][2], gBootRegs[0][3], gBootRegs[0][4], gBootRegs[0][5], gBootRegs[0][6],\n'
+     '        gBootRegsOk[1], gBootRegs[1][0], gBootRegs[1][1], gBootRegs[1][2], gBootRegs[1][3], gBootRegs[1][4], gBootRegs[1][5], gBootRegs[1][6],\n'
+     '        d.ok[0], d.live[0][0], d.live[0][1], d.live[0][2], d.live[0][3], d.live[0][4], d.live[0][5], d.live[0][6],\n'
+     '        d.ok[1], d.live[1][0], d.live[1][1], d.live[1][2], d.live[1][3], d.live[1][4], d.live[1][5], d.live[1][6]);\n'
+     '    return n > 0 ? (size_t)n : 0;\n'
+     '}\n'
      'extern "C" void sheng_backlight_lid(bool closed) {'),
+    ('extern "C" void sheng_backlight_start(void) {\n'
+     '    if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}\n'
+     '    native_backlight_stats[0] = 1;\n'
+     '    wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);\n'
+     '    for (uint32_t halt : kHalt) {\n'
+     '        // The AHB branches run under hardware clock gating (HW_CTL, bit 1 of the branch register): their CLK_OFF bit says off while the\n'
+     '        // bus is idle, so, as clk-branch.c does in that mode, they are not waited for (int-231 failed here on wrap 1 s_ahb, 0x23280).\n'
+     '        if (rd(gGcc.va, halt) & (1u << 1)) continue;\n'
+     '        unsigned us = 0;\n'
+     '        while ((rd(gGcc.va, halt) & (1u << 31)) && us < 200) {IODelay(1); ++us;}\n'
+     '        if (us == 200) {fail(2, (int)halt); return;}\n'
+     '    }\n'
+     '    const bool usable[2] = {true, true};',
+     'extern "C" void sheng_backlight_start(void) {\n'
+     '    if (!mapWindow(gGcc, kGcc, 0x70000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}\n'
+     '    (void)mapWindow(gTlmm, kTlmm, 0xd0000);\n'
+     '    native_backlight_stats[0] = 1;\n'
+     '    wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);\n'
+     '    const uint32_t seRcg[2] = {0x27148u, 0x27618u};\n'
+     '    const uint32_t seCbcr[2] = {0x27140u, 0x27610u};\n'
+     '    for (unsigned idx = 0; idx < 2; ++idx) {\n'
+     '        const uint32_t dfsr = rd(gGcc.va, seRcg[idx] + 0x14u);\n'
+     '        const uint32_t cmd = rd(gGcc.va, seRcg[idx]);\n'
+     '        if (!(dfsr & 1u) && !(cmd & 2u)) {\n'
+     '            // Ensure 19.2 MHz XO + ROOT_EN on QUP0 SE1/SE5 RCG before polling CBCR\n'
+     '            wr(gGcc.va, seRcg[idx] + 0x4u, (rd(gGcc.va, seRcg[idx] + 0x4u) & ~0x371fu) | 1u);\n'
+     '            wr(gGcc.va, seRcg[idx], cmd | 3u);\n'
+     '            for (unsigned j = 0; j < 500 && (rd(gGcc.va, seRcg[idx]) & 1u); ++j) IODelay(10);\n'
+     '        }\n'
+     '        gBlDiag[2 + idx] = rd(gGcc.va, seRcg[idx]);\n'
+     '    }\n'
+     '    for (uint32_t halt : kHalt) {\n'
+     '        if (rd(gGcc.va, halt) & (1u << 1)) continue;\n'
+     '        unsigned us = 0;\n'
+     '        while ((rd(gGcc.va, halt) & (1u << 31)) && us < 2000) {IODelay(1); ++us;}\n'
+     '        if (us == 2000) {fail(2, (int)halt); return;}\n'
+     '    }\n'
+     '    bool usable[2] = {false, false};\n'
+     '    const unsigned i2cPins[2][2] = {{4u, 5u}, {206u, 207u}};\n'
+     '    for (unsigned idx = 0; idx < 2; ++idx) {\n'
+     '        unsigned us = 0;\n'
+     '        if (!(rd(gGcc.va, seCbcr[idx]) & (1u << 1))) {\n'
+     '            while ((rd(gGcc.va, seCbcr[idx]) & (1u << 31)) && us < 2000) {IODelay(1); ++us;}\n'
+     '        }\n'
+     '        gBlDiag[idx] = rd(gGcc.va, seCbcr[idx]);\n'
+     '        if ((gBlDiag[idx] & (1u << 31)) && !(gBlDiag[idx] & (1u << 1))) continue;\n'
+     '        if (gTlmm.va) {\n'
+     '            for (unsigned p : i2cPins[idx]) {\n'
+     '                const uint32_t old = rd(gTlmm.va, p * 0x1000u);\n'
+     '                if (((old >> 2) & 0xfu) != 1u) {\n'
+     '                    uint32_t cfg = (old & ~0x3ffu) | 3u | (1u << 2);\n'
+     '                    if (old & (1u << 11)) cfg |= 1u << 12;\n'
+     '                    wr(gTlmm.va, p * 0x1000u, cfg);\n'
+     '                }\n'
+     '            }\n'
+     '        }\n'
+     '        volatile uint32_t *se = gSe[idx].va;\n'
+     '        const uint32_t fw = rd(se, GENI_FW_REVISION);\n'
+     '        gBlDiag[4 + idx] = (fw >> 8) & 0xffu;\n'
+     '        if (gBlDiag[4 + idx] == GENI_PROTO_I2C && !(rd(se, GENI_CLK_CFG) & 1u)) {\n'
+     '            unsigned lv = 0;\n'
+     '            if (rd(gGcc.va, seRcg[idx] + 0x14u) & 1u) {\n'
+     '                for (unsigned l = 0; l < 8; ++l) {\n'
+     '                    const uint32_t c = rd(gGcc.va, seRcg[idx] + 0x1cu + 4u * l);\n'
+     '                    if (((c >> 8) & 7u) == 0 && ((c >> 12) & 3u) == 0 && (c & 31u) <= 1) { lv = l; break; }\n'
+     '                }\n'
+     '            }\n'
+     '            wr(se, 0x28u, rd(se, 0x28u) | 0x7fu);\n'
+     '            wr(se, 0xe30u, rd(se, 0xe30u) | 0xfu);\n'
+     '            wr(se, 0x24u, 0x7fu);\n'
+     '            wr(se, 0x20u, 1u);\n'
+     '            wr(se, 0xe18u, 0u);\n'
+     '            wr(se, 0xe1cu, rd(se, 0xe1cu) | 0xcu);\n'
+     '            wr(se, 0x7cu, lv);\n'
+     '            wr(se, GENI_CLK_CFG, (7u << 4) | 1u);\n'
+     '            wr(se, GENI_SCL_COUNTERS, (10u << 20) | (12u << 10) | 26u);\n'
+     '        }\n'
+     '        gBlDiag[6 + idx] = rd(se, GENI_CLK_CFG);\n'
+     '        usable[idx] = (gBlDiag[4 + idx] == GENI_PROTO_I2C);\n'
+     '    }\n'
+     '    IOLog("[YUDI-BL] start usable=(%u,%u) cbcr=(0x%x,0x%x) rcg=(0x%x,0x%x) proto=(0x%x,0x%x) clk=(0x%x,0x%x)\\n",\n'
+     '          usable[0] ? 1u : 0u, usable[1] ? 1u : 0u, gBlDiag[0], gBlDiag[1], gBlDiag[2], gBlDiag[3],\n'
+     '          gBlDiag[4], gBlDiag[5], gBlDiag[6], gBlDiag[7]);\n'
+     '    if (!usable[0] && !usable[1]) { fail(2, (int)seCbcr[0]); return; }'),
 ]
 for old, new in bl_repls:
-    require(old in bl_txt, f'AppleARMBacklight.cpp missing: {old}')
+    require(old in bl_txt, f'AppleARMBacklight.cpp missing: {old[:80]}')
     bl_txt = bl_txt.replace(old, new, 1)
-# Ensure SE1 (gpio4/5) and SE5 (gpio206/207) I2C timing is programmed if ABL left CLK_CFG unset
-bl_init_old = '    const bool usable[2] = {true, true};'
-bl_init_new = '''    // Ensure SM8475 QUP0 SE1/SE5 GENI I2C timing is configured if bootloader left CLK_CFG unset
-    const uint32_t seRcg[2] = {0x27148u, 0x27618u};
-    for (unsigned idx = 0; idx < 2; ++idx) {
-        volatile uint32_t *se = gSe[idx].va;
-        if (((rd(se, GENI_FW_REVISION) >> 8) & 0xffu) == GENI_PROTO_I2C && !(rd(se, GENI_CLK_CFG) & 1u)) {
-            unsigned lv = 0;
-            if (rd(gGcc.va, seRcg[idx] + 0x14u) & 1u) {
-                for (unsigned l = 0; l < 8; ++l) {
-                    const uint32_t c = rd(gGcc.va, seRcg[idx] + 0x1cu + 4u * l);
-                    if (((c >> 8) & 7u) == 0 && ((c >> 12) & 3u) == 0 && (c & 31u) <= 1) { lv = l; break; }
-                }
-            }
-            wr(se, 0x28u, rd(se, 0x28u) | 0x7fu);
-            wr(se, 0xe30u, rd(se, 0xe30u) | 0xfu);
-            wr(se, 0x24u, 0x7fu);
-            wr(se, 0x20u, 1u);
-            wr(se, 0xe18u, 0u);
-            wr(se, 0xe1cu, rd(se, 0xe1cu) | 0xcu);
-            wr(se, 0x7cu, lv);
-            wr(se, GENI_CLK_CFG, (7u << 4) | 1u);
-            wr(se, GENI_SCL_COUNTERS, (10u << 20) | (12u << 10) | 26u);
-        }
-    }
-    const bool usable[2] = {true, true};'''
-require(bl_init_old in bl_txt, 'AppleARMBacklight.cpp missing usable[2]')
-bl_txt = bl_txt.replace(bl_init_old, bl_init_new, 1)
 bl_src.write_text(bl_txt)
 
-compile_cpp(bl_src, BL_OUT / 'AppleARMBacklight.o', ('-I', str(KITS)))
+compile_cpp(bl_src, BL_OUT / 'AppleARMBacklight.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
 bl_late = BL_OUT / 'AppleARMBacklight.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_AppleARMBacklight.cpp',
      BL_OUT / 'AppleARMBacklight.o', bl_late])
-print('Backlight: compiled dual KTZ8866 (SE1 0x984000 + SE5 0x994000)')
+print('Backlight: compiled SM8475 yudi dual KTZ8866 (SE1 0x984000 + SE5 0x994000, poll-only + Port 0 diag)')
 
 # 3f. SM8475 (yudi) USB-C Device (AppleUSBXDCI) + Host (AppleUSBXHCI) via QcomDwc3 + NXP eusb2_repeater@4f
 USB_SRC = DEVICE / 'drivers/QcomDwc3'

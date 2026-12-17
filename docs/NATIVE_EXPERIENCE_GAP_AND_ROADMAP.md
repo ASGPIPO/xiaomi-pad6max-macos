@@ -1,15 +1,15 @@
-# 小米平板 6 Max 14 (`yudi`) vs 原生 Apple Silicon Mac 全面对比与优化路线图 (`v0.0.1`)
+# 小米平板 6 Max 14 (`yudi`) vs 原生 Apple Silicon Mac 全面对比与优化路线图 (`v0.0.2`)
 
-> 本文基于 **Stage-4.12k2 + `vsync=120` + `ethernet=1`**（6 GiB RAM 窗口）在实机连续运行 1 小时 22 分钟后的**纯只读全系统采集**整理，严格区分 **【证据】** 与 **【推测】**。
+> 本文基于 `Stage-4.12k2` 全系统只读基线与 **`Stage-4.12l + P0-1 + P0-2`** 实机验证结果更新，严格区分 **【证据】** 与 **【推测】**。
 
 ---
 
 ## 一、全子系统现状对比表（`yudi` macOS 27.3 vs 原生 Apple Silicon Mac）
 
-| 维度 | 原生 Apple Silicon Mac | `yudi` (`v0.0.1`) 现状（**【证据】**） | 差距评级 |
+| 维度 | 原生 Apple Silicon Mac | `yudi` (`v0.0.2`) 现状（**【证据】**） | 差距评级 |
 | :--- | :--- | :--- | :---: |
-| **显示输出与高刷** | 120 Hz ProMotion 动态刷新、背光平滑调节、休眠秒唤醒 | `2880×1800` **真 120 Hz 零拷贝硬件直出**（`cp=0, fb=0, slow=0`）；但**无硬件背光亮度条（KTZ8866 未接入 macOS 亮度接口）**、息屏/闲置后存在屏幕变黑难靠系统唤醒的现象（实测系统仍在线 `up 1:22`，`CGDisplayIsAsleep=0`，`dpu 120Hz`） | **P0** |
-| **GPU / Metal / OpenGL 兼容** | Metal + AppleMetalGLRenderer 完整支持，Safari / Photos / 屏保稳定 | 纯 Metal 性能满血（**1,731.5 GFLOPS** / 合成 398 FPS / 毛玻璃 295 FPS）；但 **OpenGL-on-Metal 桥接在 `CGLQueryRendererInfo` / `CGLChoosePixelFormat` → `gldCreateDevice` → `GLDDeviceRec::init` 触发 `MTLReleaseAssertionFailure` (`SIGABRT`)**，直接导致 **Safari、Photos、WallpaperLegacyExtension 闪退** | **P0** |
+| **显示输出与背光控制** | 120 Hz ProMotion 动态刷新、背光平滑调节、休眠秒唤醒 | `2880×1800` **真 120 Hz 零拷贝硬件直出**（无 VNC 拖拽 **`92.2 FPS`**、毛玻璃 **`86.7 FPS`**，`cp=0, fb=0, slow=0`）；**P0-2 已完成双 KTZ8866 (`QUP0 SE1/SE5`) 硬件背光接入 `AppleARMBacklight`**，`DisplayServicesSetBrightness` 双向验证 `0` 错误；仍需完成息屏唤醒联动验证 | **已完成核心 / 持续打磨** |
+| **GPU / Metal / OpenGL 兼容** | Metal + AppleMetalGLRenderer 完整支持，Safari / Photos / 屏保稳定 | 纯 Metal 满血（**1,731.5 GFLOPS** / 合成 398 FPS / 毛玻璃 295 FPS）；**P0-1 已在 `NativeBridgeMetalFrontend.mm` 对 `AppleMetalOpenGLRenderer` 暴露 `MTLGPUFamilyApple5 (1005)`**，`CGLQueryRendererInfo err=0, nrend=2`，**Safari、Photos、WallpaperAerialsExtension、ScreensharingAgent (VNC)** 全部稳定运行 | **已修复（v0.0.2）** |
 | **系统服务与后台噪音** | 原生 SEP / CoreBrightness / Spotlight 协同，无反复崩溃进程 | 无 Apple SEP，`seputil` 每 10 秒被拉起失败一次并在 `dmesg` 刷屏 `DYLD shared region unnest`；`CacheDeleteExtension`、`spotlightknowledged.updater` 偶发崩溃；`PMRD: power event 14` 由定时 `caffeinate` 循环每 90 秒触发 | **P0** |
 | **引导可靠性** | 100% 冷启/重启稳定 | 已知可用 6 GiB 镜像 `fastboot boot` 成功率 **21 / 25 = 84.0%**（近期 `4.12j–4.12k2` 为 **6 / 7 = 85.7%**）；偶发早期启动停在 `warning: arc4random not implemented` 附近退回 fastboot（重启前执行 `sync` 后连续 3/3 一次成功） | **P1** |
 | **音频（扬声器 / 麦克风）** | 多扬声器 + 阵列麦 + 空间音频 | `system_profiler SPAudioDataType` 显示 **0 个音频设备**（Qualcomm LPASS / WSA883x 功放 / ADSP 驱动未移植） | **P1** |

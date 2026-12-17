@@ -42,4 +42,30 @@ addition = anchor + (
 )
 assert anchor in mm, "NativeAdrenoMetalPlugin.mm tu_debug anchor missing"
 mm_path.write_text(mm.replace(anchor, addition, 1))
-print("Applied yudi A730 Mesa errata patch + IR3_SHADER_DEBUG/FD_MESA_DEBUG hooks cleanly.")
+
+fe_path = Path("UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm")
+fe = fe_path.read_text()
+fe_old = (
+    'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
+    ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up\n'
+    '  Dl_info caller;\n'
+    '  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;\n'
+    ' }\n'
+    ' return gFamilyAnswer(self,_cmd,family);\n'
+    '}'
+)
+fe_new = (
+    'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
+    ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up\n'
+    '  Dl_info caller;\n'
+    '  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname) {\n'
+    '   if(strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;\n'
+    '   if(family==1005 && strstr(caller.dli_fname,"AppleMetalOpenGLRenderer"))return YES;\n'
+    '  }\n'
+    ' }\n'
+    ' return gFamilyAnswer(self,_cmd,family);\n'
+    '}'
+)
+assert fe_old in fe, "NativeBridgeMetalFrontend.mm familyForCaller anchor missing"
+fe_path.write_text(fe.replace(fe_old, fe_new, 1))
+print("Applied yudi A730 Mesa errata + IR3/FD hooks + AppleMetalOpenGLRenderer Apple5 (1005) compat cleanly.")
