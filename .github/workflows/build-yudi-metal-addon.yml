@@ -20,6 +20,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
     steps:
+      - name: Checkout yudi-port-lab (patches)
+        uses: actions/checkout@v4
+        with:
+          path: yudi-port-lab
+
       - name: Checkout UniXNU core (with submodules)
         uses: actions/checkout@v4
         with:
@@ -27,6 +32,51 @@ jobs:
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
+
+      - name: Apply yudi Adreno 730v3 Mesa errata patch + IR3_SHADER_DEBUG hook
+        run: |
+          python3 - <<'PY'
+          import json, shutil
+          from pathlib import Path
+
+          # 1. Install yudi-a730-errata.patch into UniXNU/patches/mesa/ and register in adreno-compiler-inputs.json
+          src_patch = Path("yudi-port-lab/patches/yudi-a730-errata.patch")
+          dst_patch = Path("UniXNU/patches/mesa/yudi-a730-errata.patch")
+          shutil.copy2(src_patch, dst_patch)
+          pins_path = Path("UniXNU/scripts/data/adreno-compiler-inputs.json")
+          pins = json.loads(pins_path.read_text())
+          if "patches/mesa/yudi-a730-errata.patch" not in pins["patches"]:
+              pins["patches"].append("patches/mesa/yudi-a730-errata.patch")
+          pins_path.write_text(json.dumps(pins, indent=2) + "\n")
+
+          # 2. Patch NativeAdrenoMetalPlugin.mm to also read /private/var/ngpu/ir3_debug, ir3-debug=, /private/var/ngpu/fd_debug
+          mm_path = Path("UniXNU/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm")
+          mm = mm_path.read_text()
+          anchor = """        if (FILE *flags = fopen("/private/var/ngpu/tu_debug", "r")) {
+            char line[128] = {};
+            if (fgets(line, sizeof line, flags)) {line[strcspn(line, "\\n")] = 0; setenv("TU_DEBUG", line, 1);}
+            fclose(flags);
+        }"""
+          addition = anchor + """
+        if (FILE *ir3f = fopen("/private/var/ngpu/ir3_debug", "r")) {
+            char line[128] = {};
+            if (fgets(line, sizeof line, ir3f)) {line[strcspn(line, "\\n")] = 0; if (line[0]) setenv("IR3_SHADER_DEBUG", line, 1);}
+            fclose(ir3f);
+        }
+        if (FILE *fdf = fopen("/private/var/ngpu/fd_debug", "r")) {
+            char line[128] = {};
+            if (fgets(line, sizeof line, fdf)) {line[strcspn(line, "\\n")] = 0; if (line[0]) setenv("FD_MESA_DEBUG", line, 1);}
+            fclose(fdf);
+        }
+        {
+            char ir3val[64] = {};
+            if (bootArgValue("ir3-debug=", ir3val, sizeof ir3val) && ir3val[0])
+                setenv("IR3_SHADER_DEBUG", ir3val, 1);
+        }"""
+          assert anchor in mm, "NativeAdrenoMetalPlugin.mm tu_debug anchor missing"
+          mm_path.write_text(mm.replace(anchor, addition, 1))
+          print("Applied yudi A730 Mesa errata patch + IR3_SHADER_DEBUG/FD_MESA_DEBUG hooks cleanly.")
+          PY
 
       - name: Install Mesa/Turnip build dependencies
         run: |

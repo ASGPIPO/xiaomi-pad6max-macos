@@ -1,0 +1,218 @@
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index f74587c..c22226d 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -809,7 +809,7 @@ a7xx_base = GPUProps(
+ a7xx_gen1 = GPUProps(
+         supports_uav_ubwc = True,
+         fs_must_have_non_zero_constlen_quirk = True,
+-        enable_tp_ubwc_flag_hint = True,
++        enable_tp_ubwc_flag_hint = False,
+         reading_shading_rate_requires_smask_quirk = True,
+         cs_lock_unlock_quirk = True,
+     )
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 12d6560..ac8fc6f 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -192,8 +192,19 @@ struct alias_table_state {
+     */
+    reg_bitset full_alloc;
+    reg_bitset half_alloc;
++
++   /* QCTDD07824087: allocate half registers from full_alloc on a7xx gen1. */
++   bool share_half_full_alloc;
+ };
+ 
++static reg_bitset *
++get_alloc_regs(struct alias_table_state *state, struct ir3_register *reg)
++{
++   if ((reg->flags & IR3_REG_HALF) && !state->share_half_full_alloc)
++      return &state->half_alloc;
++   return &state->full_alloc;
++}
++
+ static void
+ add_table_entry(struct alias_table_state *state, unsigned alias_reg,
+                 struct ir3_register *src)
+@@ -333,8 +344,7 @@ alloc_alias(struct alias_table_state *state, struct ir3_instruction *instr,
+ 
+    assert(num_aliases > 0);
+ 
+-   reg_bitset *alloc_regs =
+-      (src0->flags & IR3_REG_HALF) ? &state->half_alloc : &state->full_alloc;
++   reg_bitset *alloc_regs = get_alloc_regs(state, src0);
+ 
+    /* All the GPRs used by this alias group that aren't already allocated by
+     * previous alias groups.
+@@ -510,9 +520,7 @@ alloc_aliases(struct alias_table_state *state, struct ir3_instruction *instr,
+     */
+    foreach_src (src, instr) {
+       if (can_alias_src(src) && !(src->flags & IR3_REG_ALIAS)) {
+-         reg_bitset *alloc_regs = (src->flags & IR3_REG_HALF)
+-                                     ? &state->half_alloc
+-                                     : &state->full_alloc;
++         reg_bitset *alloc_regs = get_alloc_regs(state, src);
+          BITSET_SET(*alloc_regs, src->num);
+       }
+    }
+@@ -539,11 +547,13 @@ alloc_aliases(struct alias_table_state *state, struct ir3_instruction *instr,
+ }
+ 
+ static bool
+-insert_aliases(struct ir3_instruction *instr)
++insert_aliases(struct ir3_instruction *instr, bool share_half_full_alloc)
+ {
+    bool progress = false;
+ 
+-   struct alias_table_state state = {0};
++   struct alias_table_state state = {
++      .share_half_full_alloc = share_half_full_alloc,
++   };
+    struct ir3_cursor cursor = ir3_before_instr(instr);
+ 
+    unsigned regs[instr->srcs_count];
+@@ -629,10 +639,14 @@ ir3_insert_alias_tex(struct ir3 *ir)
+ 
+    bool progress = false;
+ 
++   const bool share_half_full_alloc =
++      ir->compiler->gen == 7 &&
++      !ir->compiler->info->props.has_event_write_sample_count;
++
+    foreach_block (block, &ir->block_list) {
+       foreach_instr_safe (instr, &block->instr_list) {
+          if (has_alias_srcs(instr)) {
+-            progress |= insert_aliases(instr);
++            progress |= insert_aliases(instr, share_half_full_alloc);
+          }
+       }
+    }
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index a06d6f8..6f8bd14 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3475,6 +3475,10 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+ 
+       make_dst_dummy(sam);
+       array_insert(ctx->block, ctx->block->keeps, sam);
++      if (ctx->so->type == MESA_SHADER_FRAGMENT &&
++          ctx->compiler->gen == 7 && (sam->flags & IR3_INSTR_S2EN)) {
++         ctx->so->need_pixlod = true;
++      }
+       break;
+    }
+    case nir_intrinsic_prefetch_tex_ir3: {
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 02c3812..4b99f1c 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1627,7 +1627,8 @@ struct ir3_mark_helpers_data {
+ };
+ 
+ static void
+-instr_mark_helpers(struct ir3_mark_helpers_data *bd,
++instr_mark_helpers(struct ir3_compiler *compiler,
++                   struct ir3_mark_helpers_data *bd,
+                    struct ir3_instruction *instr)
+ {
+    if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {
+@@ -1668,9 +1669,12 @@ instr_mark_helpers(struct ir3_mark_helpers_data *bd,
+    case OPC_DSXPP_1:
+    case OPC_DSYPP_1: {
+       if (instr->opc == OPC_SAM && has_dummy_dst(instr)) {
+-         /* sam requires helper invocations except for dummy prefetch
+-          * instructions.
++         /* Prefetch sam.s2en on a7xx reads src2 from fiber 0; keep helpers
++          * enabled until after it so fiber 0 is valid (Mesa 189ee824).
+           */
++         if (compiler->gen == 7 && (instr->flags & IR3_INSTR_S2EN)) {
++            instr->flags |= IR3_INSTR_NEEDS_HELPERS;
++         }
+          return;
+       }
+ 
+@@ -1776,7 +1780,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
+          }
+ 
+          foreach_instr_rev (instr, &block->instr_list) {
+-            instr_mark_helpers(bd, instr);
++            instr_mark_helpers(ctx->compiler, bd, instr);
+ 
+             /* We only care about the last instruction needing helpers. */
+             if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 3fe3d4d..a809252 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -623,6 +623,7 @@ add_prefetch(struct prefetches *prefetches, nir_def *def)
+ 
+ struct prefetch_state {
+    struct prefetches tex, sampler;
++   unsigned max_prefetches;
+ };
+ 
+ static bool
+@@ -659,7 +660,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+       bool tex_already_prefetched = is_already_prefetched(&state->tex, descs[0]);
+ 
+       if (!tex_already_prefetched &&
+-          state->tex.num_prefetches == MAX_PREFETCHES)
++          state->tex.num_prefetches == state->max_prefetches)
+          return false;
+ 
+       assert(texture_index >= 0);
+@@ -668,7 +669,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+             is_already_prefetched(&state->sampler, descs[1]);
+ 
+          if (!sampler_already_prefetched &&
+-             state->sampler.num_prefetches == MAX_PREFETCHES)
++             state->sampler.num_prefetches == state->max_prefetches)
+             return false;
+ 
+          if (tex_already_prefetched && sampler_already_prefetched)
+@@ -690,7 +691,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+    } else {
+       assert(instr->type == nir_instr_type_intrinsic);
+ 
+-      if (state->tex.num_prefetches == MAX_PREFETCHES)
++      if (state->tex.num_prefetches == state->max_prefetches)
+          return false;
+ 
+       if (is_already_prefetched(&state->tex, descs[0]))
+@@ -737,7 +738,15 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+    nir_function_impl *preamble = main->preamble ? main->preamble->impl : NULL;
+    nir_builder b;
+    bool progress = false;
+-   struct prefetch_state state = {};
++   struct prefetch_state state = { .max_prefetches = MAX_PREFETCHES };
++   if (v->compiler->gen == 7 && !v->compiler->info->props.has_event_write_sample_count) {
++      if (v->type == MESA_SHADER_FRAGMENT)
++         state.max_prefetches = 4;
++      else if (v->binning_pass)
++         state.max_prefetches = 16;
++      else
++         state.max_prefetches = 8;
++   }
+ 
+    nir_def **preamble_defs =
+       calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 8c228e9..5c4c7da 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2507,9 +2507,13 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
+    unsigned primid_loc = ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_ID);
+    unsigned viewid_loc = ir3_find_input_loc(fs, VARYING_SLOT_VIEW_INDEX);
+ 
++   unsigned num_nonpos_var = fs->total_in;
++   if (CHIP == A7XX && (DIV_ROUND_UP(num_nonpos_var, 4) & 1))
++      num_nonpos_var += 4;
++
+    tu_cs_emit_regs(
+       cs,
+-      VPC_PS_CNTL(CHIP, .numnonposvar = fs->total_in, .primidloc = primid_loc,
++      VPC_PS_CNTL(CHIP, .numnonposvar = num_nonpos_var, .primidloc = primid_loc,
+                   .varying = fs && fs->total_in, .viewidloc = viewid_loc));
+ }
+ 
