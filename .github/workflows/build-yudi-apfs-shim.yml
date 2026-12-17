@@ -52,7 +52,8 @@ jobs:
           PY
           ls -lh out/apfs-shim/boot-shims.bin
 
-      - name: Upload apfs-shim artifact
+      - name: Upload apfs-shim artifact (private repos only)
+        if: ${{ github.event.repository.private == true || vars.ENABLE_PRIVATE_ARTIFACTS == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yudi-macos-26C5035r-apfs-shim

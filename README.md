@@ -1,57 +1,70 @@
-# yudi 移植实验室
+# yudi-port-lab (`v0.0.1`)
 
-这个项目探索在小米平板 6 Max 14（`yudi` / Snapdragon 8+ Gen 1）上运行 macOS `27.3 (26C5035r)`。首版目标是显示可操作的桌面、支持至少一种输入，并能重启回原系统。本仓提供经过测试的离线/真机采集校验工具链、板级候选配置、只读 UEFI 探针源码与 BL 解锁后的收口流水线；**不提供刷机包、不含厂商闭源二进制与 Apple 系统卷**。
+**Xiaomi Pad 6 Max 14 (`yudi` / Qualcomm SM8475 / Snapdragon 8+ Gen 1) — macOS 27.3 (`26C5035r`, XNU `12377.121.6`) Bring-Up & Hardware Porting Lab**
 
-> 当前状态：**小米 Pad 6 Max 14 已完成 Bootloader 解锁**，已切入 `macOS 27.3 (26C5035r)` + `owner-signed-root-policies`（非 Apple 原生 ARV）路线，保持代码签名强制开启。真机 `F1–F9` 实采、11 门配置与 `VROOTB01` 策略束尚未最终闭合前，所有候选配置仍为 `DO NOT BOOT`。
+> **Release `v0.0.1` Baseline**: `Stage-4.12k2 + vsync=120 + ethernet=1` (6 GiB RAM window, 120 Hz zero-copy DPU 8.0 direct scanout, Adreno 730v3 Metal Turnip @ 862 MHz, 8-core 4+3+1 EPSS CPUFreq, NT36532 touchscreen, Nanosic 803 magnetic keyboard & trackpad, dual-port polling USB-C CDC console + SSH).
+
+---
+
+## Legal & Compliance Notice (法律与合规声明)
+
+- **Pure Source / Zero Proprietary Blobs**：本仓库仅包含开源代码、硬件适配补丁、构建脚本与技术文档。**不包含、不托管、不分发**任何 Apple macOS 系统镜像、IPSW、`.dmg`/`.aea`、trustcache、kernelcache、Apple 签名头/密钥，亦不分发小米/高通/联咏/Nanosic 闭源厂商固件或预编译二进制制品。
+- **Bring Your Own Files**：所有构建脚本均要求用户自行提供合法获取的本地文件（包括从个人合法拥有的设备提取的硬件固件，并仅做 SHA-256 校验）。
+- **Security Intact（安全红线）**：本工程**绝不**禁用或弱化 Code Signing / AMFI / SIP / APFS Seal 校验（明确禁止 `cs_enforcement_disable`、`amfi_get_out_of_my_way`、`allow_unauthenticated_root` 与 `CONFIG_XNU_NATIVE_AES`）。
+- **Research & Trademarks**：本项目仅用于个人硬件互操作与操作系统底层研究，与 Apple Inc.、Xiaomi Inc.、Qualcomm Incorporated 无任何关联或背书关系。用户须自行遵守所在地区法律及各软件许可协议（包括 Apple macOS 软件许可协议）。详见 [NOTICE](NOTICE)。
+
+---
+
+## `v0.0.1` 硬件与实测基线（Hardware Matrix & Benchmarks）
+
+### 已打通与实测指标（实机 `yudi` 12 GB SKU，6 GiB RAM 窗口）
+
+| 子系统 | 状态 | 实测数据与说明 |
+| :--- | :---: | :--- |
+| **显示管线（DPU 8.0.5 `0x80050000`）** | 正常 | `2880×1800` **真 120 Hz**（`per≈8.3 ms`），`NSScreen.maximumFramesPerSecond = 120`，**100% 零拷贝硬件直出**（`cp=0, fb=0, slow=0`，SMMU Bank 3 `0` fault） |
+| **GPU（Adreno 730v3 `0x07030002` + Metal Turnip）** | 正常 | 862 MHz (`gpu-perf=10`, `bw=9`)；防折叠 FP32 算力 **1,731.5 GFLOPS**（峰值 98.1%）；全屏合成 **398.3 FPS**（2.51 ms）；全屏 25-tap 毛玻璃 **294.6 FPS**（3.39 ms）；显存 Blit **51.21 GB/s** |
+| **CPU（SM8475 4×A510 + 3×A710 + 1×X2）** | 正常 | 8 核全在线，3 簇 EPSS 调频（最高 `2.02 / 2.75 / 3.19 GHz` + L3 `1.80 GHz` + DDR Tier-2）；单核 `memcpy` `7.19–7.94 GB/s`（`14.4–15.8 GB/s R+W`）；8 核 SHA-256 `5,505 MB/s` |
+| **系统空闲功耗与调度** | 正常 | `Stage-4.12k2` 修复键盘 I2C 忙等后，空闲 `kernel_task` 从 `101.1%` 降至 **`6.1%`**（`keyboard` 线程 `0.55%`），待机温度 `27.5–35.6 °C` |
+| **触摸屏（Novatek NT36532 SPI4）** | 正常 | `28800×18000` 1:1 精准映射（四角对称偏差 `3–6 mm` 正常指腹半径，插线/电池态一致，15 分钟静置 0 漂移） |
+| **磁吸键盘 & 触控板（Nanosic 803 I2C）** | 可用 | `ShengKeyboardCover` (`5593:163`) 自动注册，实测 `1,915` 条 HID 报告 `0` 失败、`0` 丢键；打字存在约 `8–13 ms` 轻微延迟；触控板以相对指针+滚轮工作（无 Apple 原生多指手势） |
+| **USB-C 调试与网络** | 正常 | 自研轮询双口 USB2 CDC-ACM（Port 0 实时内核串口 + Port 1 直通本机 `sshd`），支持零按键 `reboot fastboot` 与 `ethernet=1`（`en0`） |
+| **存储与安全** | 正常 | Native UFS 持久化 APFS Data 卷（`data-persist=2`），SIP `enabled`，AMFI/CS 完整开启，SMMU 0 fault |
+| **未完成 / 差距项** | 待开发 | 扬声器/麦克风音频、Wi-Fi、蓝牙、电池电量计、背光调节/真休眠唤醒、OpenGL-on-Metal 崩溃（影响 Safari/Photos）、Apple 原生多指触控手势、12 GiB 全内存窗口。详见 [原生体验差距与路线图](docs/NATIVE_EXPERIENCE_GAP_AND_ROADMAP.md) |
+
+---
 
 ## 仓库结构
 
-- `check_memory.py`、`observed.json`、`expected.json`、`test_memory.py`：离线 JSON 内存窗口比较器与正反测试（含 Python `-O` 模式）。
-- `yudi_lab/` & `yudi_cli.py`：零第三方依赖（Python 3.9+）的完整验证工具链：
-  - `e6`：基于双源 36 固定 `no-map` + `entry40` + 16 动态区表的 E6 内存冲突与真机 `--runtime` `F1–F9` 校验。
-  - `parse-probe`：`yudi-probe-v2/v2.1` 日志严格解析器、FNV-1a/32 逐行校验与 EFI 内存账/GOP 身份核对。
-  - `post-unlock`：BL 已解锁后的 `fastboot getvar all` 校验（强制 `product == yudi`、`unlocked == yes`、严格数字 `anti <= 1`、自动脱敏序列号、6-LUN 分区尺寸核对、`userdata` LBA 推算与回退脚本红线审计）。
-  - `preflight`：`macOS 27.3 (26C5035r)` 四层配置合并、11 项 `CONFIG_XNU_*` 硬门、`NATIVE_AES` 防呆与签名放宽红线扫描。
-  - `root-policies`：`VROOTB01` owner-signed 策略束结构与有序窗口映射校验。
-  - `audit`：端到端就绪审计汇总。
-- `configs/`：`sm8475_yudi_forbidden.json`、`yudi_ufs_partition_template.json`、`board-macos-26C5035r.toml`、`yudi_macos_26C5035r_defconfig`。
-- `probe/`：只读 UEFI 探针 `yudi-probe-v21.c` 与宿主构建 `Makefile`（`clang -DPROBE_HOST_TEST`）。
-- `firmware/`：从 `yudi-evidence` 对齐的 PrePi 入口 HOB 与 `YudiRuntimeEvidence.h` 硬门参考（`entry-handoff/`）及 `build-yudi-source-storage.py`（`storage/`）。
-- `docs/`：[BL 解锁后真机采集与收口清单](docs/POST_UNLOCK_CHECKLIST.md)、[系统架构与就绪说明](docs/ARCHITECTURE.md)。
+- `package/`：核心驱动源码
+  - `YudiTouchProbe.cpp`：SM8475 QUP0 SE4 SPI4 + Novatek NT36532 触控驱动（`BSD-2-Clause-Patent`）
+  - `YudiUsbCdc.cpp`：DWC3 轮询双口 USB2 CDC-ACM（Port 0 控制台/遥测 + Port 1 `sshd` 桥接，`BSD-2-Clause-Patent`）
+- `patches/`：`yudi-a730-errata.patch`（Mesa Turnip Adreno 730v3 勘误补丁）
+- `scripts/`：板级内核/显示/Adreno730/启动镜像/`userdata-root.img` 纯开源构建脚本
+- `tools/`：宿主机零持久化调试与诊断工具（[yudi_port0.py](tools/yudi_port0.py)、[yudi_cdc_pipe.py](tools/yudi_cdc_pipe.py)、[yudi_ssh.sh](tools/yudi_ssh.sh)、[yudi_safe_boot.sh](tools/yudi_safe_boot.sh)、[yudi_touch_diag.py](tools/yudi_touch_diag.py)、[yudi_cpu_diag_collect.sh](tools/yudi_cpu_diag_collect.sh)）
+- `configs/`：`sm8475_yudi_forbidden.json`、`board-macos-26C5035r.toml`、`yudi-macos-26C5035r.dts`、`yudi-adreno730-hw.json`、`yudi_macos_26C5035r_defconfig`
+- `firmware/`：UEFI PrePi/MemoryInitPeiLib 入口交接参考与 UFS 源存储构建脚本
+- `probe/`：只读 UEFI 探针 `yudi-probe-v21.c`
+- `yudi_lab/` & `tests/`：离线内存窗口、探针解析、解锁门禁、配置预检与策略束结构测试套件
+- `docs/`：
+  - [原生体验全面检查与优化路线图](docs/NATIVE_EXPERIENCE_GAP_AND_ROADMAP.md)
+  - [从零重建并恢复备份操作手册](docs/REBUILD_AND_RESTORE.md)
+  - [Fastboot 引导成功率与早期启动竞态记录](docs/BOOT_RELIABILITY_LOG.md)
+  - [BL 解锁后真机采集清单](docs/POST_UNLOCK_CHECKLIST.md) & [系统架构说明](docs/ARCHITECTURE.md)
 
-## 已通过的进度
+---
 
-| 完成项 | 通过范围 |
-| --- | --- |
-| BootShim 普通版和双启动版 | 两种配置完成构建 |
-| yudi 基础 UEFI | 固件完成重建并枚举 55 个卷内文件 |
-| 独立 UniXNU EFI 启动管理器 | 产物完成构建，配置发现与默认回退两个模拟对照通过 |
-| DarwinBoot 交接 | QEMU 对照中观察到预期的接口交接及缺件拒绝 |
-| 实验 XNU 原生内核和集合 | 两件完成构建、预链接与宿主解析 |
-| 实验 Data 副本 | 临时副本的 APFS 只读检查通过，前后摘要一致 |
-| UFS 板级参数验证 | 宿主合成测试 17/17 |
-| 离线内存窗口检查器 | `test_memory.py` 4/4 自动测试通过（含 `-O` 模式） |
-| E6 / 探针 v2.1 / 解锁门禁 / macOS 预检 / VROOTB01 审计 | `tests/` 18/18 自动测试通过（含 `clang -Werror` 编译 `yudi-probe-v21.c` 并通过 FNV-1a/32 闭环） |
-
-基础证据索引见 [yudi-evidence INDEX.md](https://github.com/a414339491-source/yudi-evidence/blob/713d49762b929a5763e55342010b3e57e79fdbab/INDEX.md)。
-
-## 复现与运行
-
-需要 Python 3.9 或更新版本（无第三方依赖），以及 `clang`（可选，用于编译运行 `probe/yudi-probe-v21.c` 宿主测试）：
+## 快速自检（无第三方依赖，Python 3.9+）
 
 ```sh
 python3 check_memory.py observed.json expected.json
 python3 -m unittest -v test_memory
 python3 -m unittest discover -s tests -t . -v
 
-# 运行各离线门禁与审计
 python3 yudi_cli.py e6
 python3 yudi_cli.py preflight configs/board-macos-26C5035r.toml configs/yudi_macos_26C5035r_defconfig
 python3 yudi_cli.py audit
 ```
 
-BL 已解锁的真机只读采集与数据回填请按 [docs/POST_UNLOCK_CHECKLIST.md](docs/POST_UNLOCK_CHECKLIST.md) 逐步执行。
-
 ## 许可证
 
-本仓原创工具、示例和测试采用 [MIT 许可证](LICENSE)。链接或衍生自其他项目的资料保留各自的许可证。
+本仓原创脚本、工具、配置与文档采用 [MIT 许可证](LICENSE)；内核驱动与 UEFI 衍生代码采用 `BSD-2-Clause-Patent`，完整第三方归属与声明见 [NOTICE](NOTICE)。

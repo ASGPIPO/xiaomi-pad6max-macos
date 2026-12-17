@@ -140,9 +140,17 @@ jobs:
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
           chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py
-          curl -fsSL "https://raw.githubusercontent.com/sm8450-mainline/firmware-xiaomi-yudi/main/usr/lib/firmware/qcom/sm8475/Xiaomi/yudi/novatek_nt36532_m80_fw_csot.bin" \
-            -o yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin
-          echo "ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4  yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin" | shasum -a 256 -c -
+          if [ -n "${YUDI_TOUCH_FW_URL:-}" ]; then
+            curl -fsSL "${YUDI_TOUCH_FW_URL}" \
+              -o yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin
+            echo "ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4  yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin" | shasum -a 256 -c -
+          elif [ -f "${YUDI_FIRMWARE_DIR:-}/novatek_nt36532_m80_fw_csot.bin" ]; then
+            cp "${YUDI_FIRMWARE_DIR}/novatek_nt36532_m80_fw_csot.bin" yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin
+            echo "ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4  yudi-device/firmware/novatek/novatek_nt36532_m80_fw_csot.bin" | shasum -a 256 -c -
+          else
+            echo "ERROR: Supply device-extracted novatek_nt36532_m80_fw_csot.bin via YUDI_FIRMWARE_DIR or private repository variable YUDI_TOUCH_FW_URL." >&2
+            exit 1
+          fi
 
           python3 - <<'PY'
           from pathlib import Path
@@ -706,8 +714,8 @@ jobs:
             ls -lh artifacts/
           fi
 
-      - name: Upload compiled XNU 12377.121.6 kernel artifacts
-        if: steps.build-kernel.outcome == 'success'
+      - name: Upload compiled XNU 12377.121.6 kernel artifacts (private repos only)
+        if: ${{ steps.build-kernel.outcome == 'success' && (github.event.repository.private == true || vars.ENABLE_PRIVATE_ARTIFACTS == 'true') }}
         uses: actions/upload-artifact@v4
         with:
           name: yudi-xnu-12377.121.6-macos27

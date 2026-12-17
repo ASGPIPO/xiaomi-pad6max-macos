@@ -1,0 +1,49 @@
+yudi-port-lab — Third-Party Licenses & Attribution Notice
+=========================================================
+
+This repository contains original tooling, board configurations, kernel
+patches, drivers, and documentation for researching macOS 27.3 (26C5035r)
+bring-up on Xiaomi Pad 6 Max 14 (`yudi`, Qualcomm SM8475 / Snapdragon 8+ Gen 1).
+
+Licensing by Directory
+----------------------
+- Root tooling, tests, scripts, and documentation (`yudi_lab/`, `tests/`,
+  `scripts/`, `tools/`, `docs/`, `configs/`): MIT License (see `LICENSE`).
+- Kernel drivers (`package/YudiTouchProbe.cpp`, `package/YudiUsbCdc.cpp`,
+  `firmware/storage/YudiStorageStart.cpp`): BSD-2-Clause-Patent, aligned with
+  upstream UniXNU.
+- UEFI entry-handoff reference files (`firmware/entry-handoff/`):
+  Derived from EDK2 / ARM Limited / Project-Silicium (`mu_qcom`) under
+  BSD-2-Clause-Patent. Original ARM Limited copyright notices are preserved.
+- Mesa Turnip Adreno 730 errata patch (`patches/yudi-a730-errata.patch`):
+  MIT License (patch against Mesa Freedreno/Turnip).
+
+Upstream Projects & Credits
+---------------------------
+- UniXNU (`https://github.com/UniXNU/UniXNU`, `UniXNU-sm8550-common`):
+  DarwinBoot, XNU integration, Adreno/Turnip/Metal and keyboard/touch plumbing.
+- Project-Silicium / mu_qcom / EDK2 (TianoCore):
+  Qualcomm SM8475 UEFI base and PrePi/MemoryInitPeiLib architecture.
+- sm8450-mainline Linux contributors:
+  SM8475 / Xiaomi `yudi` hardware register maps, DTS topology, and panel/touch
+  reference documentation.
+- Mesa 3D / Freedreno Turnip:
+  Vulkan driver for Adreno 7xx GPUs.
+- Apple Open Source (APSL-2.0):
+  XNU kernel and IONetworkingFamily open-source distributions.
+
+Non-Distribution Statement
+--------------------------
+This repository does NOT include, host, or redistribute:
+- Apple macOS operating system images, IPSWs, `.dmg` / `.aea` volumes,
+  trustcaches, kernelcaches, or Apple-signed binary headers/keys;
+- Proprietary Qualcomm, Xiaomi, Novatek, or Nanosic device firmware binaries;
+- Personal device identifiers (serial numbers, IMEIs, CPUIDs, tokens, or keys).
+
+Trademarks
+----------
+Apple, macOS, Mac, Metal, and CoreAnimation are trademarks of Apple Inc.
+Xiaomi and Xiaomi Pad are trademarks of Xiaomi Inc.
+Qualcomm, Snapdragon, and Adreno are trademarks of Qualcomm Incorporated.
+This project is an independent educational/research effort and is not
+affiliated with, endorsed by, or sponsored by any of the above companies.

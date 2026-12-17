@@ -2,6 +2,7 @@
 """Build SM8475 (yudi, Adreno 730v3 0x07030002) GMU/SMMU/PM4/Firmware kits and archive into libAdreno740.a."""
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import urllib.request
@@ -12,7 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 
-# 1. Fetch and hash-verify public A730 firmware (linux-firmware)
+# 1. Resolve & SHA-256 verify Adreno 730 firmware.
+#    - gmu_gen70000.bin and a730_sqe.fw are redistributable via upstream linux-firmware (Qualcomm license),
+#      or can be provided locally via YUDI_FIRMWARE_DIR.
+#    - a730_zap.mbn is device-signed vendor firmware: extract from your own Xiaomi Pad 6 Max 14 vendor
+#      partition into $YUDI_FIRMWARE_DIR/qcom/sm8475/Xiaomi/yudi/a730_zap.mbn (or set YUDI_ZAP_URL in private CI).
 FW_PINS = {
     'qcom/gmu_gen70000.bin': {
         'bytes': 57272,
@@ -27,14 +32,19 @@ FW_PINS = {
     'qcom/sm8475/Xiaomi/yudi/a730_zap.mbn': {
         'bytes': 11608,
         'sha256': '96d42f2177664daed1383a678e7689f12a15e3bbf2e89012c433b93654134e62',
-        'url': 'https://raw.githubusercontent.com/sm8450-mainline/firmware-xiaomi-yudi/main/usr/lib/firmware/qcom/sm8475/Xiaomi/yudi/a730_zap.mbn',
+        'url': os.environ.get('YUDI_ZAP_URL', ''),
     },
 }
 
-fw_dir = ROOT / '.cache/firmware/yudi-gpu'
+fw_dir = Path(os.environ.get('YUDI_FIRMWARE_DIR', str(ROOT / '.cache/firmware/yudi-gpu')))
 for key, pin in FW_PINS.items():
     dest = fw_dir / key
     if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != pin['sha256']:
+        if not pin['url']:
+            raise SystemExit(
+                f'Missing device-extracted firmware {dest}. Extract {Path(key).name} from your own '
+                f'Xiaomi Pad 6 Max 14 vendor partition (expected sha256={pin["sha256"]}) or set YUDI_FIRMWARE_DIR.'
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request(pin['url'], headers={'User-Agent': 'curl/8.0'})
         blob = urllib.request.urlopen(req, timeout=60).read()

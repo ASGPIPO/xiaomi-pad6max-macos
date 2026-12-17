@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEFAULT_FB="/Users/apple/.gemini/antigravity/scratch/tools/platform-tools/fastboot"
+DEFAULT_FB="${YUDI_FASTBOOT:-fastboot}"
 
 if command -v fastboot >/dev/null 2>&1; then
   FB="fastboot"

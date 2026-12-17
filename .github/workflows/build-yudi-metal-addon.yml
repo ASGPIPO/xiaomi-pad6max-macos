@@ -114,7 +114,8 @@ jobs:
               print("PASS desktop-addon.bin:", report["addon_bytes"], "bytes,", len(cdhashes), "CDHashes:", cdhashes)
           PY
 
-      - name: Upload desktop-addon.bin and CDHashes
+      - name: Upload desktop-addon.bin and CDHashes (private repos only)
+        if: ${{ github.event.repository.private == true || vars.ENABLE_PRIVATE_ARTIFACTS == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yudi-macos27-metal-addon
