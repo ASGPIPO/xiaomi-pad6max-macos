@@ -1041,7 +1041,8 @@ for old, new in kbp_repls:
     kbp_txt = kbp_txt.replace(old, new, 1)
 kbp_src.write_text(kbp_txt)
 compile_cpp(kbp_src, KBD_OUT / 'KeyboardProbe.o', (
-    '-I', str(KBD_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'
+    '-I', str(KBD_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only',
+    '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-const-variable'
 ))
 print('Keyboard: compiled SM8475 yudi Nanosic 803 magnetic keyboard + trackpad (QUP1 SE5 @ 0xa94000, SPI 358)')
 
