@@ -188,11 +188,11 @@ bool gCascade;
 NvtPart gParts[kNvtMaxParts];
 unsigned gPartCount;
 bool gImageCascadeHeader;
-uint32_t gSpanX = 18000, gSpanY = 28800; // portrait short=18000, long=28800
-uint32_t gRot = 1;                        // 1: landscape X=raw_y (0..28799), Y=17999-raw_x (0..17999)
+uint32_t gSpanX = 28800, gSpanY = 18000; // yudi NT36532 FW reports 28800 x 18000 (0x7080 x 0x4650)
+uint32_t gRot = 1;                        // 1: landscape X=sy (0..28799), Y=17999-sx (0..17999)
 int32_t gOffX = 0, gOffY = 0;             // optional pixel offsets (touch-x-off / touch-y-off)
 uint32_t gScaleX = 1000, gScaleY = 1000;  // optional per-mille scales (touch-x-scale / touch-y-scale)
-uint32_t gPollMs = 4, gIdleMs = 12;       // 250 Hz active polling, 83 Hz idle polling
+uint32_t gPollMs = 8, gIdleMs = 14;       // 125 Hz active (synced with 120 Hz vsync, deduplicated), 71 Hz idle
 uint8_t gFwInfo[16];
 uint8_t *gTxBuf, *gRxBuf;
 
@@ -614,9 +614,11 @@ void afterBoot() {
         memcpy(gFwInfo, info, sizeof(gFwInfo));
         uint32_t x = ((uint32_t)info[4] << 8) | info[5];
         uint32_t y = ((uint32_t)info[6] << 8) | info[7];
-        // Handle either 1x (1800x2880) or 10x (18000x28800) FW info reporting.
-        if (x >= 1700 && x <= 1900 && y >= 2700 && y <= 3100) { x *= 10; y *= 10; }
-        if (x >= 17000 && x <= 19000 && y >= 27000 && y <= 31000) { gSpanX = x; gSpanY = y; }
+        // Handle either 1x or 10x FW info reporting in landscape (28800x18000 on yudi) or portrait (18000x28800).
+        if ((x >= 1700 && x <= 1900 && y >= 2700 && y <= 3100) ||
+            (x >= 2700 && x <= 3100 && y >= 1700 && y <= 1900)) { x *= 10; y *= 10; }
+        if ((x >= 17000 && x <= 19000 && y >= 27000 && y <= 31000) ||
+            (x >= 27000 && x <= 31000 && y >= 17000 && y <= 19000)) { gSpanX = x; gSpanY = y; }
         IOLog("[YUDI-TOUCH] fw=0x%x type=0x%x ch=%ux%u raw_xy=%ux%u span=%ux%u\n",
               info[0], info[13], info[2], info[3],
               (((uint32_t)info[4] << 8) | info[5]), (((uint32_t)info[6] << 8) | info[7]),
@@ -745,8 +747,8 @@ void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("touch-idle-ms", &gIdleMs, sizeof(gIdleMs));
     if (gScaleX < 500u || gScaleX > 1500u) gScaleX = 1000u;
     if (gScaleY < 500u || gScaleY > 1500u) gScaleY = 1000u;
-    if (gPollMs < 2u || gPollMs > 20u) gPollMs = 4u;
-    if (gIdleMs < gPollMs || gIdleMs > 50u) gIdleMs = 12u;
+    if (gPollMs < 2u || gPollMs > 20u) gPollMs = 8u;
+    if (gIdleMs < gPollMs || gIdleMs > 50u) gIdleMs = 14u;
 
     gTxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
     gRxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
@@ -799,6 +801,8 @@ void touchThread(void *, wait_result_t) {
     uint32_t seenIrq = gTouchIrqEvents;
     bool prevDown = false;
     unsigned idleLoops = 0;
+    unsigned lastPubCount = 0;
+    int lastPubIds[kNvtFingers] = {}, lastPubXs[kNvtFingers] = {}, lastPubYs[kNvtFingers] = {};
     for (;;) {
         if (irqArmed) {
             uint64_t deadline = 0;
@@ -871,8 +875,20 @@ void touchThread(void *, wait_result_t) {
             count++;
         }
         if (count > 0 || prevDown) {
-            native_touch_valid = native_touch_valid + 1;
-            publishFingers(count, ids, xs, ys);
+            bool changed = (count != lastPubCount);
+            for (unsigned i = 0; !changed && i < count; ++i) {
+                if (ids[i] != lastPubIds[i] || xs[i] != lastPubXs[i] || ys[i] != lastPubYs[i]) changed = true;
+            }
+            if (changed) {
+                native_touch_valid = native_touch_valid + 1;
+                publishFingers(count, ids, xs, ys);
+                lastPubCount = count;
+                for (unsigned i = 0; i < count; ++i) {
+                    lastPubIds[i] = ids[i];
+                    lastPubXs[i] = xs[i];
+                    lastPubYs[i] = ys[i];
+                }
+            }
             prevDown = count > 0;
             idleLoops = 0;
         } else if (idleLoops < 1000u) {

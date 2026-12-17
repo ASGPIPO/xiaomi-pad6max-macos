@@ -657,7 +657,9 @@ kbp_src = KBD_OUT / 'KeyboardProbe.cpp'
 kbp_txt = (KITS / 'KeyboardProbe.cpp').read_text()
 kbp_repls = [
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
-     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; }'),
+     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; }\n'
+     'static unsigned gKbdUseHall = 0;\n'
+     'static bool gKbdProbed = false;'),
     ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
      'constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;\n'
      '// gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.\n'
@@ -674,8 +676,50 @@ kbp_repls = [
      'constexpr uint32_t kRcg = 0x28618;\n'
      'constexpr uint32_t kSeIntid = 32 + 358, kTlmmIntid = 32 + 208;\n'
      'constexpr unsigned kStatusPin = 46, kSleepPin = 42, kResetPin = 83, kSdaPin = 48, kSclPin = 49, kIrqPin = 50, kLidPin = 10, kTabletPin = 23;'),
-    ('    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);          // qup2_se1, no pull, 2 mA',
-     '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 3u | (1u << 2));   // qup13 (func 1), pull-up, 2 mA'),
+    ('    for (PinIndex i : kHallPins) {\n'
+     '        if (!(rd32(pin(i), kIntrStatus) & 1u)) continue;\n'
+     '        wr32(pin(i), kIntrStatus, 0);\n'
+     '        __atomic_fetch_add(&kb->hallIrqs, 1, __ATOMIC_RELEASE);\n'
+     '        wake = true;\n'
+     '    }',
+     '    if (gKbdUseHall) {\n'
+     '        for (PinIndex i : kHallPins) {\n'
+     '            if (!pin(i) || !(rd32(pin(i), kIntrStatus) & 1u)) continue;\n'
+     '            wr32(pin(i), kIntrStatus, 0);\n'
+     '            __atomic_fetch_add(&kb->hallIrqs, 1, __ATOMIC_RELEASE);\n'
+     '            wake = true;\n'
+     '        }\n'
+     '    }'),
+    ('bool setupPins() {\n'
+     '    for (unsigned i = 0; i < sizeof kPins / sizeof *kPins; ++i)\n'
+     '        if (!mapRegion(kTlmm + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);\n'
+     '    // Every pin interrupt off until it is armed.\n'
+     '    for (PinIndex i : kInterruptPins) wr32(pin(i), kIntrCfg, rd32(pin(i), kIntrCfg) & ~1u);\n'
+     '    setOutput(PinReset, false); wr32(pin(PinReset), kCtl, 1u << 9);           // output low, no pull, 2 mA\n'
+     '    setOutput(PinSleep, false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // output low, pull-down\n'
+     '    wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull\n'
+     '    wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found\n'
+     '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);          // qup2_se1, no pull, 2 mA\n'
+     '    for (PinIndex i : kHallPins) wr32(pin(i), kCtl, 3u);            // input, pull-up\n'
+     '    return true;\n'
+     '}',
+     'bool setupPins() {\n'
+     '    PE_parse_boot_argn("keyboard-hall", &gKbdUseHall, sizeof gKbdUseHall);\n'
+     '    const unsigned nPins = gKbdUseHall ? (unsigned)(sizeof kPins / sizeof *kPins) : (unsigned)PinLid;\n'
+     '    for (unsigned i = 0; i < nPins; ++i)\n'
+     '        if (!mapRegion(kTlmm + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);\n'
+     '    // Disable IRQ on PinIrq (and hall pins only if keyboard-hall=1).\n'
+     '    wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~1u);\n'
+     '    if (gKbdUseHall) for (PinIndex i : kHallPins) wr32(pin(i), kIntrCfg, rd32(pin(i), kIntrCfg) & ~1u);\n'
+     '    setOutput(PinReset, false); wr32(pin(PinReset), kCtl, 1u << 9);           // output low, no pull, 2 mA\n'
+     '    setOutput(PinSleep, false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // output low, pull-down\n'
+     '    wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull\n'
+     '    wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found\n'
+     '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 3u | (1u << 2));           // qup13 (func 1), pull-up, 2 mA\n'
+     '    if (gKbdUseHall) for (PinIndex i : kHallPins) wr32(pin(i), kCtl, 3u);     // input, pull-up\n'
+     '    IOLog("[YUDI-KBD] pins ok hall=%u\\n", gKbdUseHall);\n'
+     '    return true;\n'
+     '}'),
     ('bool setupRails() {\n',
      'bool setupRails() {\n'
      '    unsigned wantRails = 0;\n'
@@ -690,6 +734,32 @@ kbp_repls = [
      '    wr32(kb->gccVote.va, 0x018u, rd32(kb->gccVote.va, 0x018u) | 1u);'),
     ('            const uint32_t v = rd32((reg >> 12) == 0x1e ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);',
      '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);'),
+    ('    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;',
+     '    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;\n'
+     '    IOLog("[YUDI-KBD] se=0xa94000 proto=0x%x dfs=%u khz=%u clkcfg=0x%x\\n", proto, level, kb->khz, rd32(se, GENI_CLK_CFG));'),
+    ('    for (PinIndex i : kInterruptPins) {\n'
+     '        uint32_t cfg = rd32(pin(i), kIntrCfg) & ~((7u << 5) | (3u << 2) | (1u << 1) | 1u);\n'
+     '        cfg |= (3u << 5) | ((i == PinIrq ? 1u : 3u) << 2) | (1u << 1) | (1u << 4);   // AP, rising (controller) or both edges (hall)\n'
+     '        wr32(pin(i), kIntrCfg, cfg);\n'
+     '        wr32(pin(i), kIntrStatus, 0);\n'
+     '    }\n'
+     '    rc = armcpu_spi_share(kTlmmIntid, tlmmIrq, nullptr);\n'
+     '    if (rc) return fail(4, 0x1000 | rc);\n'
+     '    for (PinIndex i : kInterruptPins) wr32(pin(i), kIntrCfg, rd32(pin(i), kIntrCfg) | 1u);',
+     '    for (PinIndex i : kInterruptPins) {\n'
+     '        if (i != PinIrq && !gKbdUseHall) continue;\n'
+     '        uint32_t cfg = rd32(pin(i), kIntrCfg) & ~((7u << 5) | (3u << 2) | (1u << 1) | 1u);\n'
+     '        cfg |= (3u << 5) | ((i == PinIrq ? 1u : 3u) << 2) | (1u << 1) | (1u << 4);   // AP, rising (controller) or both edges (hall)\n'
+     '        wr32(pin(i), kIntrCfg, cfg);\n'
+     '        wr32(pin(i), kIntrStatus, 0);\n'
+     '    }\n'
+     '    rc = armcpu_spi_share(kTlmmIntid, tlmmIrq, nullptr);\n'
+     '    if (rc) return fail(4, 0x1000 | rc);\n'
+     '    for (PinIndex i : kInterruptPins) {\n'
+     '        if (i != PinIrq && !gKbdUseHall) continue;\n'
+     '        wr32(pin(i), kIntrCfg, rd32(pin(i), kIntrCfg) | 1u);\n'
+     '    }\n'
+     '    IOLog("[YUDI-KBD] irqs ok se=%u tlmm=%u\\n", kSeIntid, kTlmmIntid);'),
     ('bool powerOn() {\n'
      '    setOutput(PinSleep, false);\n'
      '    setOutput(PinReset, false);\n'
@@ -751,7 +821,7 @@ kbp_repls = [
      '    bool probed = false;\n'
      '    for (unsigned tries = 0; tries < 5; ++tries) {\n'
      '        const bool wr = writeBuffer(verCmd, sizeof verCmd);\n'
-     '        IOSleep(5);\n'
+     '        IOSleep(10);\n'
      '        const bool rd = readFrame();\n'
      '        if (rd) {\n'
      '            for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
@@ -763,6 +833,7 @@ kbp_repls = [
      '        if (wr && rd && (kb->frame[0] == 0x57 || kb->frame[0] == 0x32)) { probed = true; break; }\n'
      '        IOSleep(40);\n'
      '    }\n'
+     '    gKbdProbed = probed;\n'
      '    if (!probed) native_keyboard_stats[1] = 0x803;\n'
      '    return true;\n'
      '}\n'
@@ -775,9 +846,85 @@ kbp_repls = [
      '    (void)control(WN8030_CMD_TOUCHPAD, 1);\n'
      '    return true;\n'
      '}'),
-    ('    stage(7);\n    publishLid(kb->lid, kb->lid);',
-     '    stage(7);\n    publishLid(kb->lid, kb->lid);\n'
-     '    { unsigned forceAtt = 0; if (PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt) && forceAtt && !kb->attached) attachCover(); }'),
+    ('void keyboardThread(void *, wait_result_t) {\n'
+     '    thread_set_thread_name(current_thread(), "keyboard");\n'
+     '    Keyboard *kb = gKb;\n'
+     '    stage(1);\n'
+     '    if (!setupPins()) return;\n'
+     '    stage(2);\n'
+     '    if (!setupRails()) return;\n'
+     '    stage(3);\n'
+     '    if (!setupClocks() || !setupBus()) return;\n'
+     '    stage(4);\n'
+     '    if (!setupInterrupts()) return;\n'
+     '    // The hall state before the cover can attach.\n'
+     '    kb->lid = !level(PinLid);\n'
+     '    kb->tablet = !level(PinTablet);\n'
+     '    kb->inputEnabled = !kb->lid && !kb->tablet;\n'
+     '    native_keyboard_stats[9] = (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    native_keyboard_stats[10] = kb->inputEnabled;\n'
+     '    stage(5);\n'
+     '    if (!powerOn()) return;\n'
+     '    stage(6);\n'
+     '    if (!loadImage()) return;\n'
+     '    sheng_keyboard_cover_output_sink(ledRequest, nullptr);\n'
+     '    stage(7);\n'
+     '    publishLid(kb->lid, kb->lid);   // the state read at stage 4; serve() reads the sensor again within kHallPollMs\n'
+     '    serve();\n'
+     '}',
+     'void keyboardThread(void *, wait_result_t) {\n'
+     '    thread_set_thread_name(current_thread(), "keyboard");\n'
+     '    unsigned delayMs = 6000, stopStage = 99;\n'
+     '    PE_parse_boot_argn("keyboard-delay-ms", &delayMs, sizeof delayMs);\n'
+     '    PE_parse_boot_argn("keyboard-stop", &stopStage, sizeof stopStage);\n'
+     '    if (delayMs > 30000) delayMs = 30000;\n'
+     '    if (delayMs) IOSleep(delayMs);\n'
+     '    Keyboard *kb = gKb;\n'
+     '    IOLog("[YUDI-KBD] start delay=%u stop=%u khz=%u\\n", delayMs, stopStage, kb->khz);\n'
+     '    stage(1);\n'
+     '    if (!setupPins() || stopStage <= 1) return;\n'
+     '    stage(2);\n'
+     '    if (!setupRails() || stopStage <= 2) return;\n'
+     '    stage(3);\n'
+     '    IOLog("[YUDI-KBD] clocks enter\\n");\n'
+     '    if (!setupClocks() || stopStage <= 3) return;\n'
+     '    IOLog("[YUDI-KBD] bus enter\\n");\n'
+     '    if (!setupBus() || stopStage <= 4) return;\n'
+     '    stage(4);\n'
+     '    if (!setupInterrupts() || stopStage <= 5) return;\n'
+     '    kb->lid = gKbdUseHall ? !level(PinLid) : false;\n'
+     '    kb->tablet = gKbdUseHall ? !level(PinTablet) : false;\n'
+     '    kb->inputEnabled = gKbdUseHall ? (!kb->lid && !kb->tablet) : true;\n'
+     '    native_keyboard_stats[9] = (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    native_keyboard_stats[10] = kb->inputEnabled;\n'
+     '    stage(5);\n'
+     '    if (!powerOn() || stopStage <= 6) return;\n'
+     '    stage(6);\n'
+     '    if (!loadImage()) return;\n'
+     '    sheng_keyboard_cover_output_sink(ledRequest, nullptr);\n'
+     '    stage(7);\n'
+     '    publishLid(kb->lid, kb->lid);\n'
+     '    { unsigned forceAtt = gKbdProbed ? 1u : 0u; PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt); if (forceAtt && !kb->attached) attachCover(); }\n'
+     '    IOLog("[YUDI-KBD] serving att=%d probed=%d\\n", kb->attached ? 1 : 0, gKbdProbed ? 1 : 0);\n'
+     '    serve();\n'
+     '}'),
+    ('void readHall() {\n'
+     '    Keyboard *kb = gKb;\n'
+     '    const bool wasLid = kb->lid;\n'
+     '    kb->lid = !level(PinLid);\n'
+     '    kb->tablet = !level(PinTablet);\n'
+     '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    publishLid(kb->lid, kb->lid != wasLid);\n'
+     '    const bool enabled = !kb->lid && !kb->tablet;',
+     'void readHall() {\n'
+     '    if (!gKbdUseHall) return;\n'
+     '    Keyboard *kb = gKb;\n'
+     '    const bool wasLid = kb->lid;\n'
+     '    kb->lid = !level(PinLid);\n'
+     '    kb->tablet = !level(PinTablet);\n'
+     '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    publishLid(kb->lid, kb->lid != wasLid);\n'
+     '    const bool enabled = !kb->lid && !kb->tablet;'),
     ('void publishLid(bool closed, bool changed) {\n'
      '    __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);\n'
      '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
@@ -789,10 +936,6 @@ kbp_repls = [
      '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
      '    if (!lidSleep) return;\n'
      '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'),
-    ('    const bool enabled = !kb->lid && !kb->tablet;',
-     '    unsigned useHall = 0;\n'
-     '    PE_parse_boot_argn("keyboard-hall", &useHall, sizeof useHall);\n'
-     '    const bool enabled = useHall ? (!kb->lid && !kb->tablet) : true;'),
     ('    if (!readFrame()) return false;\n    bump(6);',
      '    if (!readFrame()) return false;\n'
      '    for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
@@ -803,7 +946,7 @@ kbp_repls = [
      '        if (!kb->attached) attachCover();\n'
      '        if (kb->hid && kb->inputEnabled) {'),
     ('    unsigned khz = 1000, backlight = 0;',
-     '    unsigned khz = 400, backlight = 0;'),
+     '    unsigned khz = 100, backlight = 0;'),
 ]
 for old, new in kbp_repls:
     require(old in kbp_txt, f'KeyboardProbe.cpp missing: {old[:80]}')
@@ -1780,7 +1923,11 @@ cf_repls = [
     ('constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};',
      'constexpr int kCpuDomain[] = {0, 0, 0, 0, 1, 1, 1, 2};'),
     ('bool gMemBcmEnabled = true;',
-     'bool gMemBcmEnabled = false;'),
+     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;'),
+    ('    gMemBcmEnabled = (memBcmEn != 0);',
+     '    gMemBcmEnabled = (memBcmEn != 0);\n    gMemBcmPin = (memBcmEn >= 2u);'),
+    ('            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;',
+     '            if (gMemBcmPin || framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;'),
     ('unsigned gGoldShedMode = 1u;',
      'unsigned gGoldShedMode = 0u;'),
     ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
