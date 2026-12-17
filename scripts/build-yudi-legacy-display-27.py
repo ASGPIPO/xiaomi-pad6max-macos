@@ -779,7 +779,6 @@ kbp_repls = [
      '        while (result == GeniPending) {\n'
      '            const uint32_t st = rd32(kb->se.va, GENI_M_IRQ_STATUS);\n'
      '            if (st) {\n'
-     '                if (st & GENI_M_TX_WATERMARK) wr32(kb->se.va, GENI_TX_WATERMARK, 0);\n'
      '                wr32(kb->se.va, GENI_M_IRQ_CLEAR, st);\n'
      '                result = geni_i2c_event(&kb->bus, st);\n'
      '                bump(12);\n'
