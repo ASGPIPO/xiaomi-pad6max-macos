@@ -30,6 +30,8 @@ volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_
     native_touch_valid, native_touch_contacts, native_touch_hid_reports;
 volatile int native_touch_error;
 volatile int native_touch_last_x = -1, native_touch_last_y = -1;
+volatile int native_touch_raw_x = -1, native_touch_raw_y = -1;
+volatile int32_t native_touch_raw_extent[4] = {0x7fffffff, -1, 0x7fffffff, -1};
 volatile uint32_t native_touch_seq;
 volatile uint32_t native_touch_count;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
@@ -190,6 +192,8 @@ uint32_t gSpanX = 18000, gSpanY = 28800; // portrait short=18000, long=28800
 uint32_t gRot = 1;                        // 1: landscape X=raw_y (0..28799), Y=17999-raw_x (0..17999)
 int32_t gOffX = 0, gOffY = 0;             // optional pixel offsets (touch-x-off / touch-y-off)
 uint32_t gScaleX = 1000, gScaleY = 1000;  // optional per-mille scales (touch-x-scale / touch-y-scale)
+uint32_t gPollMs = 4, gIdleMs = 12;       // 250 Hz active polling, 83 Hz idle polling
+uint8_t gFwInfo[16];
 uint8_t *gTxBuf, *gRxBuf;
 
 void (*volatile gTouchSink)(void *);
@@ -607,12 +611,16 @@ void afterBoot() {
         IOSleep(10);
     }
     if ((uint8_t)(info[0] + info[1]) == 0xff) {
+        memcpy(gFwInfo, info, sizeof(gFwInfo));
         uint32_t x = ((uint32_t)info[4] << 8) | info[5];
         uint32_t y = ((uint32_t)info[6] << 8) | info[7];
         // Handle either 1x (1800x2880) or 10x (18000x28800) FW info reporting.
         if (x >= 1700 && x <= 1900 && y >= 2700 && y <= 3100) { x *= 10; y *= 10; }
         if (x >= 17000 && x <= 19000 && y >= 27000 && y <= 31000) { gSpanX = x; gSpanY = y; }
-        IOLog("[YUDI-TOUCH] fw=0x%x type=0x%x ch=%ux%u span=%ux%u\n", info[0], info[13], info[2], info[3], gSpanX, gSpanY);
+        IOLog("[YUDI-TOUCH] fw=0x%x type=0x%x ch=%ux%u raw_xy=%ux%u span=%ux%u\n",
+              info[0], info[13], info[2], info[3],
+              (((uint32_t)info[4] << 8) | info[5]), (((uint32_t)info[6] << 8) | info[7]),
+              gSpanX, gSpanY);
     } else {
         IOLog("[YUDI-TOUCH] fw info default span=%ux%u\n", gSpanX, gSpanY);
     }
@@ -733,8 +741,12 @@ void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("touch-y-off", &gOffY, sizeof(gOffY));
     PE_parse_boot_argn("touch-x-scale", &gScaleX, sizeof(gScaleX));
     PE_parse_boot_argn("touch-y-scale", &gScaleY, sizeof(gScaleY));
+    PE_parse_boot_argn("touch-poll-ms", &gPollMs, sizeof(gPollMs));
+    PE_parse_boot_argn("touch-idle-ms", &gIdleMs, sizeof(gIdleMs));
     if (gScaleX < 500u || gScaleX > 1500u) gScaleX = 1000u;
     if (gScaleY < 500u || gScaleY > 1500u) gScaleY = 1000u;
+    if (gPollMs < 2u || gPollMs > 20u) gPollMs = 4u;
+    if (gIdleMs < gPollMs || gIdleMs > 50u) gIdleMs = 12u;
 
     gTxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
     gRxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
@@ -796,8 +808,8 @@ void touchThread(void *, wait_result_t) {
             else thread_block(THREAD_CONTINUE_NULL);
             seenIrq = gTouchIrqEvents;
         } else {
-            // Adaptive polling: 8 ms (~125 Hz) while active or within ~1.2 s of last touch, 16 ms (~62 Hz) when idle.
-            IOSleep((prevDown || idleLoops < 150u) ? 8u : 16u);
+            // Adaptive polling: default 4 ms (~250 Hz) while active or within ~1.2 s of last touch, 12 ms when idle.
+            IOSleep((prevDown || idleLoops < 300u) ? gPollMs : gIdleMs);
         }
         if (!nvtRead(kNvtEventBuf, pt, sizeof(pt))) continue;
         native_touch_frames = native_touch_frames + 1;
@@ -819,10 +831,21 @@ void touchThread(void *, wait_result_t) {
             if (id == 0 || id > kNvtFingers || (st != 1 && st != 2)) continue;
             const uint32_t rx = ((uint32_t)t[1] << 8) | t[2];
             const uint32_t ry = ((uint32_t)t[3] << 8) | t[4];
-            if (rx >= gSpanX || ry >= gSpanY) continue;
+            if (count == 0) {
+                native_touch_raw_x = (int)rx;
+                native_touch_raw_y = (int)ry;
+                if ((int32_t)rx < native_touch_raw_extent[0]) native_touch_raw_extent[0] = (int32_t)rx;
+                if ((int32_t)rx > native_touch_raw_extent[1]) native_touch_raw_extent[1] = (int32_t)rx;
+                if ((int32_t)ry < native_touch_raw_extent[2]) native_touch_raw_extent[2] = (int32_t)ry;
+                if ((int32_t)ry > native_touch_raw_extent[3]) native_touch_raw_extent[3] = (int32_t)ry;
+            }
+            const uint32_t spanX = gSpanX > 1u ? gSpanX : 18000u;
+            const uint32_t spanY = gSpanY > 1u ? gSpanY : 28800u;
+            const uint32_t crx = rx < spanX ? rx : (spanX - 1u);
+            const uint32_t cry = ry < spanY ? ry : (spanY - 1u);
             // Normalize into landscape 28800 x 18000 (matching NativeHidInput transformCoordinate(28800, 18000)).
-            const uint32_t sx = (uint32_t)((uint64_t)rx * 17999ull / (gSpanX - 1u)); // 0..17999 (portrait X)
-            const uint32_t sy = (uint32_t)((uint64_t)ry * 28799ull / (gSpanY - 1u)); // 0..28799 (portrait Y)
+            const uint32_t sx = (uint32_t)((uint64_t)crx * 17999ull / (spanX - 1u)); // 0..17999 (portrait X)
+            const uint32_t sy = (uint32_t)((uint64_t)cry * 28799ull / (spanY - 1u)); // 0..28799 (portrait Y)
             int outX = 0, outY = 0;
             switch (gRot & 3u) {
             case 0: outX = (int)sy;            outY = (int)sx;            break;
@@ -863,6 +886,40 @@ void touchThread(void *, wait_result_t) {
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gTouchSinkContext = context;
     __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
+}
+
+extern "C" void yudi_touch_set_cal(uint32_t rot, uint32_t sx, uint32_t sy, int32_t ox, int32_t oy) {
+    gRot = rot & 3u;
+    if (sx >= 500u && sx <= 1500u) gScaleX = sx;
+    if (sy >= 500u && sy <= 1500u) gScaleY = sy;
+    if (ox >= -5000 && ox <= 5000) gOffX = ox;
+    if (oy >= -5000 && oy <= 5000) gOffY = oy;
+}
+
+extern "C" void yudi_touch_set_span(uint32_t spanX, uint32_t spanY) {
+    if (spanX >= 1000u && spanX <= 65535u) gSpanX = spanX;
+    if (spanY >= 1000u && spanY <= 65535u) gSpanY = spanY;
+}
+
+extern "C" void yudi_touch_reset_extent(void) {
+    native_touch_raw_extent[0] = 0x7fffffff;
+    native_touch_raw_extent[1] = -1;
+    native_touch_raw_extent[2] = 0x7fffffff;
+    native_touch_raw_extent[3] = -1;
+}
+
+extern "C" size_t yudi_touch_get_info(char *buf, size_t cap) {
+    return (size_t)snprintf(buf, cap,
+        "st=%u/%u err=%d fr=%u val=%u hid=%u poll=%u/%ums rot=%u span=%ux%u scale=%u/%u off=%d/%d "
+        "raw=%d,%d raw_ext=[%d..%d, %d..%d] out=%d,%d fw=%02x,%02x,%02x%02x,%02x%02x\r\n",
+        native_touch_stage_req, native_touch_stage_done, native_touch_error,
+        native_touch_frames, native_touch_valid, native_touch_hid_reports,
+        gPollMs, gIdleMs, gRot, gSpanX, gSpanY, gScaleX, gScaleY, gOffX, gOffY,
+        native_touch_raw_x, native_touch_raw_y,
+        native_touch_raw_extent[0], native_touch_raw_extent[1],
+        native_touch_raw_extent[2], native_touch_raw_extent[3],
+        native_touch_last_x, native_touch_last_y,
+        gFwInfo[0], gFwInfo[1], gFwInfo[4], gFwInfo[5], gFwInfo[6], gFwInfo[7]);
 }
 
 // wdt-pet=N (diagnostic, default off): the tablet goes black / back to fastboot about 4-5 minutes after boot. This reads and logs the APSS

@@ -137,7 +137,7 @@ static const ShengGmuSetupWrite sheng_gmu_rsc_setup[19]={{
     '#define SHENG_GMU_COMMAND_DB_BYTES 131072u\n'
 )
 
-# SM8475 GPU + GMU OPP tables (matching yudi-capep-0x213.dtb & sm8450.dtsi ARC levels)
+# SM8475 GPU + GMU OPP tables (matching yudi-capep-0x213.dtb & sm8450.dtsi ARC levels, up to 900 MHz / 16.5 GB/s + ACV perfmode)
 gpu_opps = [
     (0, 0, 0, 0, 0),
     (220000000, 0x40, 2216000, 0, 0),
@@ -148,6 +148,9 @@ gpu_opps = [
     (645000000, 0xc0, 8192000, 0, 0),
     (710000000, 0xe0, 10687500, 0, 0),
     (765000000, 0x100, 14398000, 0, 0),
+    (815000000, 0x140, 16500000, 0, 0),
+    (862000000, 0x180, 16500000, 0, 0),
+    (900000000, 0x1a0, 16500000, 0, 0),
 ]
 gmu_opps = [
     (0, 0, 0, 0, 0),

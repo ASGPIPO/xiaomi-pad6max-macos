@@ -578,6 +578,26 @@ compile_cpp(hid_src, HID_OUT / 'NativeHidInput.o', (
     '-DNATIVE_HID_SOURCE_API=1',
     '-mgeneral-regs-only',
 ))
+# SM8475 (yudi) Nanosic 803 magnetic keyboard + touchpad HID cover (compiled against the same IOHIDDevice ABI)
+KBD_OUT = OUT / 'yudi-keyboard'
+KBD_OUT.mkdir(parents=True, exist_ok=True)
+wn_h_src = KBD_OUT / 'Wn8030.h'
+wn_h_txt = (KITS / 'Wn8030.h').read_text()
+# yudi nanosic,803 prefixes I2C write commands with client addr 0x4c (not 0x5c)
+require('#define WN8030_REG_WRITE 0x5cu' in wn_h_txt, 'Wn8030.h missing WN8030_REG_WRITE')
+wn_h_src.write_text(wn_h_txt.replace('#define WN8030_REG_WRITE 0x5cu', '#define WN8030_REG_WRITE 0x4cu', 1))
+wn_c_src = KBD_OUT / 'Wn8030.c'
+shutil.copyfile(KITS / 'Wn8030.c', wn_c_src)
+compile_c(wn_c_src, KBD_OUT / 'Wn8030.o', extra=('-I', str(KBD_OUT), '-I', str(KITS)))
+
+compile_cpp(KITS / 'KeyboardCover.cpp', KBD_OUT / 'KeyboardCover.o', (
+    '-I', str(KBD_OUT),
+    '-I', str(hid_inc),
+    '-I', str(KITS),
+    '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Versions/A/Headers',
+    '-DXNU_TARGET_OS_OSX=1',
+    '-mgeneral-regs-only',
+))
 hid_abi = json.loads(Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json').read_text())
 hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
 hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
@@ -585,31 +605,34 @@ hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 hid_by_div = {}
 for i, (_, d) in enumerate(hid_slots):
     hid_by_div.setdefault(d, []).append(i)
-hid_raw = (HID_OUT / 'NativeHidInput.o').read_bytes()
-hid_found = object_symbols(hid_raw)
-hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+hid_vtables = []
 hid_slot_of = {}
-for vt_name in hid_vtables:
-    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
-        if entry and '11IOHIDDevice' in entry[0]:
-            require(hid_slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot')
-for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
-    if name in hid_slot_of:
-        slot = hid_slot_of[name]
-    else:
-        matches = hid_by_div.get(discriminator(name[1:]), [])
-        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot')
-        slot = matches[0]
-    require(slot not in hid_pure, f'{name}: not abstract')
-    hid_bindings[name] = hid_slots[slot][0] + slide
-for vt_name in hid_vtables:
-    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
-    require(all(entries), f'{vt_name}: {len(hid_slots)} IOHIDDevice entries')
-    for i, (name, word) in enumerate(entries):
-        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
-                f'{vt_name} slot {i} ({name}) diversity {hid_slots[i][1]:#x}')
-        if '11IOHIDDevice' in name:
-            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) original entry')
+for hid_obj in (HID_OUT / 'NativeHidInput.o', KBD_OUT / 'KeyboardCover.o'):
+    hid_raw = hid_obj.read_bytes()
+    hid_found = object_symbols(hid_raw)
+    vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    for vt_name in vtables:
+        for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+            if entry and '11IOHIDDevice' in entry[0]:
+                require(hid_slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot')
+    for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+        if name in hid_slot_of:
+            slot = hid_slot_of[name]
+        else:
+            matches = hid_by_div.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: one original IOHIDDevice slot')
+            slot = matches[0]
+        require(slot not in hid_pure, f'{name}: not abstract')
+        hid_bindings[name] = hid_slots[slot][0] + slide
+    for vt_name in vtables:
+        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+        require(all(entries), f'{vt_name}: {len(hid_slots)} IOHIDDevice entries')
+        for i, (name, word) in enumerate(entries):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                    f'{vt_name} slot {i} ({name}) diversity {hid_slots[i][1]:#x}')
+            if '11IOHIDDevice' in name:
+                require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) original entry')
+    hid_vtables += vtables
 HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
 hid_text, hid_addrs = '.text\n.p2align 2\n', ''
 for name, va in sorted(hid_bindings.items()):
@@ -625,6 +648,170 @@ for stem in ('hid-bindings', 'hid-addresses'):
 hid_late = HID_OUT / 'NativeHidInput.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
      HID_OUT / 'NativeHidInput.o', hid_late])
+kbd_late = KBD_OUT / 'KeyboardCover.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
+     KBD_OUT / 'KeyboardCover.o', kbd_late])
+
+# Patch KeyboardProbe.cpp for SM8475 (yudi): QUP1 SE5 (i2c@a94000, SPI 358), GCC 0x62008, TLMM pins 46/42/83/48/49/50/10/23, internal-flash nanosic,803
+kbp_src = KBD_OUT / 'KeyboardProbe.cpp'
+kbp_txt = (KITS / 'KeyboardProbe.cpp').read_text()
+kbp_repls = [
+    ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
+     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; }'),
+    ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
+     'constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;\n'
+     '// gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.\n'
+     'constexpr uint32_t kVote = 0x52010, kVoteBits = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5);\n'
+     'constexpr uint32_t kHalts[] = {0x233d4, 0x233d0, 0x233cc, 0x23004, 0x1e13c};\n'
+     'constexpr uint32_t kRcg = 0x1e148;\n'
+     'constexpr uint32_t kSeIntid = 32 + 583, kTlmmIntid = 32 + 208;\n'
+     'constexpr unsigned kStatusPin = 56, kSleepPin = 57, kResetPin = 58, kSdaPin = 60, kSclPin = 61, kIrqPin = 62, kLidPin = 171, kTabletPin = 172;',
+     'constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00a94000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x80860000ULL;\n'
+     'constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 4;\n'
+     '// gcc-sm8450.c: QUP1 SE5 (qupv3_se13_i2c @ 0xa94000) branch votes in 0x62008 (bits 18,19,20,21,27), halt regs, SE5 RCG 0x28618.\n'
+     'constexpr uint32_t kVote = 0x62008, kVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 27);\n'
+     'constexpr uint32_t kHalts[] = {0x3314c, 0x33140, 0x28004, 0x28008, 0x28610};\n'
+     'constexpr uint32_t kRcg = 0x28618;\n'
+     'constexpr uint32_t kSeIntid = 32 + 358, kTlmmIntid = 32 + 208;\n'
+     'constexpr unsigned kStatusPin = 46, kSleepPin = 42, kResetPin = 83, kSdaPin = 48, kSclPin = 49, kIrqPin = 50, kLidPin = 10, kTabletPin = 23;'),
+    ('    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);          // qup2_se1, no pull, 2 mA',
+     '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 3u | (1u << 2));   // qup13 (func 1), pull-up, 2 mA'),
+    ('bool setupRails() {\n',
+     'bool setupRails() {\n'
+     '    unsigned wantRails = 0;\n'
+     '    if (!PE_parse_boot_argn("keyboard-rails", &wantRails, sizeof wantRails) || !wantRails) return true;\n'),
+    ('    const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};',
+     '    const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldoc12", 1800}, {"ldoc13", 3296}};'),
+    ('    if (!mapRegion(kGcc, 0x1000, kb->gccLow) || !mapRegion(kGcc + 0x1e000, 0x1000, kb->gcc1e) ||\n'
+     '        !mapRegion(kGcc + 0x23000, 0x1000, kb->gcc23) || !mapRegion(kGcc + 0x52000, 0x1000, kb->gccVote)) return fail(3, -12);\n'
+     '    wr32(kb->gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(kb->gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);',
+     '    if (!mapRegion(kGcc, 0x1000, kb->gccLow) || !mapRegion(kGcc + 0x28000, 0x1000, kb->gcc1e) ||\n'
+     '        !mapRegion(kGcc + 0x33000, 0x1000, kb->gcc23) || !mapRegion(kGcc + 0x62000, 0x1000, kb->gccVote)) return fail(3, -12);\n'
+     '    wr32(kb->gccVote.va, 0x018u, rd32(kb->gccVote.va, 0x018u) | 1u);'),
+    ('            const uint32_t v = rd32((reg >> 12) == 0x1e ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);',
+     '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);'),
+    ('bool powerOn() {\n'
+     '    setOutput(PinSleep, false);\n'
+     '    setOutput(PinReset, false);\n'
+     '    IOSleep(10);                       // supplies settle with the controller in reset\n'
+     '    setOutput(PinReset, true);\n'
+     '    IOSleep(20);                       // the boot ROM starts\n'
+     '    setOutput(PinSleep, true);\n'
+     '    IOSleep(5);\n'
+     '    if (!romWrite(WN8030_ROM_ID)) return fail(5, 1);\n'
+     '    const int id = romRead();\n'
+     '    const int state = romState();\n'
+     '    native_keyboard_stats[3] = (id & 0xff) | (state & 0xff) << 8;\n'
+     '    if (id != (int)WN8030_BOOT_ID) return fail(5, id);\n'
+     '    if (state != Wn8030RomIdle) return fail(5, 0x100 | state);\n'
+     '    return true;\n'
+     '}\n'
+     '\n'
+     'bool loadImage() {\n'
+     '    Keyboard *kb = gKb;\n'
+     '    const uint64_t start = nowMs();\n'
+     '    uint32_t code = 0;\n'
+     '    const int checked = wn8030_image_check(native_keyboard_firmware, native_keyboard_firmware_size, &code);\n'
+     '    if (checked) return fail(6, checked);\n'
+     '    uint32_t n = wn8030_header_command(kb->command, native_keyboard_firmware, code);\n'
+     '    if (!writeBuffer(kb->command, n)) return fail(6, -10);\n'
+     '    const int header = romState();\n'
+     '    native_keyboard_stats[3] |= (header & 0xff) << 16;\n'
+     '    if (header != Wn8030RomHeader) return fail(6, 0x100 | (header & 0xff));\n'
+     '    for (uint32_t offset = 0, next = 0; offset < code; offset = next) {\n'
+     '        n = wn8030_data_command(kb->command, native_keyboard_firmware, code, offset, &next);\n'
+     '        if (!n || !writeBuffer(kb->command, n)) return fail(6, (int32_t)(0x10000 | offset));\n'
+     '    }\n'
+     '    if (!romWrite(WN8030_ROM_VERIFY)) return fail(6, -11);\n'
+     '    IOSleep(10);\n'
+     '    const int verified = romState();\n'
+     '    native_keyboard_stats[3] |= (verified & 0xff) << 24;\n'
+     '    if (verified != Wn8030RomVerified) return fail(6, 0x200 | (verified & 0xff));\n'
+     '    // Edges of the interrupt line before the firmware runs are not frames.\n'
+     '    kb->service.seen = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);\n'
+     '    if (!romWrite(WN8030_ROM_BOOT)) return fail(6, -12);\n'
+     '    IOSleep(50);\n'
+     '    native_keyboard_stats[4] = (int32_t)(nowMs() - start);\n'
+     '    return true;\n'
+     '}',
+     'bool powerOn() {\n'
+     '    // Xiaomi yudi nanosic,803 MCU has internal flash: release reset/sleep and probe firmware version over 0x4c.\n'
+     '    Keyboard *kb = gKb;\n'
+     '    setOutput(PinSleep, false);\n'
+     '    setOutput(PinReset, false);\n'
+     '    IOSleep(15);\n'
+     '    setOutput(PinReset, true);\n'
+     '    IOSleep(60);\n'
+     '    setOutput(PinSleep, true);\n'
+     '    IOSleep(30);\n'
+     '    uint8_t verCmd[1 + WN8030_COMMAND_BYTES] = {};\n'
+     '    verCmd[0] = WN8030_REG_WRITE;\n'
+     '    verCmd[1] = 0x32; verCmd[2] = 0x00; verCmd[3] = 0x4f; verCmd[4] = 0x30; verCmd[5] = 0x80;\n'
+     '    verCmd[6] = 0x18; verCmd[7] = 0x01; verCmd[8] = 0x00; verCmd[9] = 0x18;\n'
+     '    bool probed = false;\n'
+     '    for (unsigned tries = 0; tries < 5; ++tries) {\n'
+     '        const bool wr = writeBuffer(verCmd, sizeof verCmd);\n'
+     '        IOSleep(5);\n'
+     '        const bool rd = readFrame();\n'
+     '        if (rd) {\n'
+     '            for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
+     '            native_keyboard_stats[3] = (int32_t)((uint32_t)kb->frame[0] | ((uint32_t)kb->frame[2] << 8) | ((uint32_t)kb->frame[3] << 16) | ((uint32_t)kb->frame[7] << 24));\n'
+     '        }\n'
+     '        IOLog("[YUDI-KBD] probe try=%u wr=%d rd=%d f=%02x %02x %02x %02x %02x %02x %02x %02x\\n",\n'
+     '              tries, wr ? 1 : 0, rd ? 1 : 0, kb->frame[0], kb->frame[1], kb->frame[2], kb->frame[3],\n'
+     '              kb->frame[4], kb->frame[5], kb->frame[6], kb->frame[7]);\n'
+     '        if (wr && rd && (kb->frame[0] == 0x57 || kb->frame[0] == 0x32)) { probed = true; break; }\n'
+     '        IOSleep(40);\n'
+     '    }\n'
+     '    if (!probed) native_keyboard_stats[1] = 0x803;\n'
+     '    return true;\n'
+     '}\n'
+     '\n'
+     'bool loadImage() {\n'
+     '    // nanosic,803 runs from internal flash; no RAM download required.\n'
+     '    Keyboard *kb = gKb;\n'
+     '    kb->service.seen = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);\n'
+     '    (void)control(WN8030_CMD_KEYBOARD_POWER, 1);\n'
+     '    (void)control(WN8030_CMD_TOUCHPAD, 1);\n'
+     '    unsigned forceAtt = 0;\n'
+     '    if (PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt) && forceAtt) attachCover();\n'
+     '    return true;\n'
+     '}'),
+    ('void publishLid(bool closed, bool changed) {\n'
+     '    __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);\n'
+     '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
+     '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX',
+     'void publishLid(bool closed, bool changed) {\n'
+     '    unsigned lidSleep = 0;\n'
+     '    PE_parse_boot_argn("keyboard-lid", &lidSleep, sizeof lidSleep);\n'
+     '    __atomic_store_n(&native_keyboard_lid_closed, (lidSleep && closed) ? 1u : 0u, __ATOMIC_RELEASE);\n'
+     '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
+     '    if (!lidSleep) return;\n'
+     '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'),
+    ('    const bool enabled = !kb->lid && !kb->tablet;',
+     '    unsigned useHall = 0;\n'
+     '    PE_parse_boot_argn("keyboard-hall", &useHall, sizeof useHall);\n'
+     '    const bool enabled = useHall ? (!kb->lid && !kb->tablet) : true;'),
+    ('    if (!readFrame()) return false;\n    bump(6);',
+     '    if (!readFrame()) return false;\n'
+     '    for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
+     '    bump(6);'),
+    ('    case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:\n'
+     '        if (kb->hid && kb->inputEnabled) {',
+     '    case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:\n'
+     '        if (!kb->attached) attachCover();\n'
+     '        if (kb->hid && kb->inputEnabled) {'),
+    ('    unsigned khz = 1000, backlight = 0;',
+     '    unsigned khz = 400, backlight = 0;'),
+]
+for old, new in kbp_repls:
+    require(old in kbp_txt, f'KeyboardProbe.cpp missing: {old[:80]}')
+    kbp_txt = kbp_txt.replace(old, new, 1)
+kbp_src.write_text(kbp_txt)
+compile_cpp(kbp_src, KBD_OUT / 'KeyboardProbe.o', (
+    '-I', str(KBD_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'
+))
+print('Keyboard: compiled SM8475 yudi Nanosic 803 magnetic keyboard + trackpad (QUP1 SE5 @ 0xa94000, SPI 358)')
 
 compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o')
 compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgeneral-regs-only',))
@@ -1614,15 +1801,102 @@ cf_repls = [
      '    if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
     ('            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);',
      '            snapshotDomain(d, gDomain[d].va && ((rd32(gDomain[d].va, kRegEnable) & 1) || (rd32(gDomain[d].va, kRegDomainState) & 0xff)), false, 0);'),
+    ('    // Drop the levels under the floor, keeping at least the highest.\n'
+     '    unsigned first = 0;\n'
+     '    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;',
+     '    // Drop the levels under the floor (E-floor for d0, P-floor for d1/d2), keeping at least the highest.\n'
+     '    const uint32_t domFloor = (d == 0) ? gEFloorKHz : gFloorKHz;\n'
+     '    unsigned first = 0;\n'
+     '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
      '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
+    ('    if (cachedSnap) {\n'
+     '        if (!cachedValid) {\n'
+     '            gBoostThermalLatched[d] = true;\n'
+     '            return false;\n'
+     '        }\n'
+     '        snap = *cachedSnap;\n'
+     '    }',
+     '    if (gBoostEnabled > 1u && (!cachedSnap || !cachedValid)) {\n'
+     '        // cpufreq-boost=2: LMh hardware-feedback-guarded turbo fallback when thermal probe is inactive.\n'
+     '        if (stateKHz && votedKHz && (uint64_t)stateKHz * 100ull < (uint64_t)votedKHz * 88ull) return false;\n'
+     '        return true;\n'
+     '    }\n'
+     '    if (cachedSnap) {\n'
+     '        if (!cachedValid) {\n'
+     '            gBoostThermalLatched[d] = true;\n'
+     '            return false;\n'
+     '        }\n'
+     '        snap = *cachedSnap;\n'
+     '    }'),
+    ('bool gBoostEnabled;',
+     'unsigned gBoostEnabled;'),
+    ('    gBoostEnabled = (boostEn != 0);',
+     '    gBoostEnabled = boostEn;'),
 ]
 for old, new in cf_repls:
     require(old in cf_txt, f'CpuFreqProbe.cpp missing: {old[:80]}')
     cf_txt = cf_txt.replace(old, new, 1)
 cf_src.write_text(cf_txt)
-compile_cpp(cf_src, CF_OUT / 'CpuFreqProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
-print('CpuFreq: compiled SM8475 3-cluster EPSS governor (4xA510 + 3xA710 + 1xX2) + L3 DCVS')
+
+# SM8475 (yudi) real TSENS v2 thermal sensor driver (2 controllers: 0x0c263000/0x0c222000 + 0x0c265000/0x0c223000)
+th_hdr = CF_OUT / 'ThermalProbe.h'
+th_htxt = (KITS / 'ThermalProbe.h').read_text()
+th_hrepls = [
+    ('static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] = {0x0c271000, 0x0c272000, 0x0c273000};\n'
+     'static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] = {0x0c222000, 0x0c223000, 0x0c224000};',
+     'static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] = {0x0c263000, 0x0c265000, 0};\n'
+     'static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] = {0x0c222000, 0x0c223000, 0};'),
+    ('static const char *const thermal_group_name[THERMAL_GROUPS] = {"cpu0-2", "cpu3-6", "cpu7", "cpuss", "gpu", "modem", "other", "unnamed"};',
+     'static const char *const thermal_group_name[THERMAL_GROUPS] = {"cpu0-3", "cpu4-6", "cpu7", "cpuss", "gpu", "modem", "other", "unnamed"};'),
+    ('    /* aoss0, cpuss0..3, cpu3 top/bottom, cpu4, cpu5, cpu6, cpu7 top/middle/bottom */\n'
+     '    {TG(OTHER), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1),\n'
+     '     TG(CPU_D1), TG(CPU_D1), TG(CPU_D2), TG(CPU_D2), TG(CPU_D2)},\n'
+     '    /* aoss1, cpu0..2, four without a zone, video, mem, modem0..3, camera0..1 */\n'
+     '    {TG(OTHER), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(OTHER), TG(OTHER), TG(MODEM),\n'
+     '     TG(MODEM), TG(MODEM), TG(MODEM), TG(OTHER), TG(OTHER)},\n'
+     '    /* aoss2, gpuss-0..7, seven without a zone */\n'
+     '    {TG(OTHER), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED),\n'
+     '     TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED)},',
+     '    /* SM8475 tsens0 (0x0c263000): aoss0, cpuss0..3, cpu4..6 (6 sensors), cpu7 (3 sensors), gpuss-0..1 */\n'
+     '    {TG(OTHER), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1),\n'
+     '     TG(CPU_D2), TG(CPU_D2), TG(CPU_D2), TG(GPU), TG(GPU)},\n'
+     '    /* SM8475 tsens1 (0x0c265000): aoss1, cpu0..3, other(5..8), ddr(9), other(10..15) */\n'
+     '    {TG(OTHER), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER),\n'
+     '     TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER)},\n'
+     '    /* SM8475 has 2 TSENS controllers; slot 2 unused */\n'
+     '    {TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED),\n'
+     '     TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED)},'),
+]
+for old, new in th_hrepls:
+    require(old in th_htxt, f'ThermalProbe.h missing: {old[:80]}')
+    th_htxt = th_htxt.replace(old, new, 1)
+th_hdr.write_text(th_htxt)
+
+th_src = CF_OUT / 'ThermalProbe.cpp'
+th_txt = (KITS / 'ThermalProbe.cpp').read_text()
+th_repls = [
+    ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};',
+     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7}, kDomainCpus[3] = {4, 3, 1};'),
+    ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        uint32_t upper = 0, critical = 0;',
+     '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!gTm[c].va) { native_thermal_over[c] = 0; for (unsigned s = 0; s < THERMAL_SENSORS; ++s) mc[c][s] = THERMAL_NONE; continue; }\n'
+     '        uint32_t upper = 0, critical = 0;'),
+    ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}',
+     '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!thermal_tm_base[c] || !thermal_srot_base[c]) { gCtrl[c] = 0; for (unsigned s = 0; s < THERMAL_SENSORS; ++s) native_thermal_mc[c][s] = THERMAL_NONE; continue; }\n'
+     '        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}'),
+]
+for old, new in th_repls:
+    require(old in th_txt, f'ThermalProbe.cpp missing: {old[:80]}')
+    th_txt = th_txt.replace(old, new, 1)
+th_src.write_text(th_txt)
+
+compile_cpp(cf_src, CF_OUT / 'CpuFreqProbe.o', ('-I', str(CF_OUT), '-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
+compile_cpp(th_src, CF_OUT / 'ThermalProbe.o', ('-I', str(CF_OUT), '-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
+print('CpuFreq+Thermal: compiled SM8475 3-cluster EPSS governor (4xA510 + 3xA710 + 1xX2) + L3 DCVS + 2xTSENS v2')
 
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -1634,11 +1908,12 @@ run(['xcrun', 'ar', 'rcs', archive,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
-     hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
+     hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', HID_OUT / 'NvtFirmware.o',
+     KBD_OUT / 'Wn8030.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', bl_late,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',
-     CF_OUT / 'CpuFreqProbe.o'])
+     CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

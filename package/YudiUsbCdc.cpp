@@ -43,6 +43,19 @@ int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 int reboot_kernel(int, char *) __attribute__((weak_import));
+size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
+extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
+extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
+size_t yudi_touch_get_info(char *, size_t) __attribute__((weak_import));
+void yudi_touch_set_cal(uint32_t, uint32_t, uint32_t, int32_t, int32_t) __attribute__((weak_import));
+void yudi_touch_set_span(uint32_t, uint32_t) __attribute__((weak_import));
+void yudi_touch_reset_extent(void) __attribute__((weak_import));
+extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_touch_range[4] __attribute__((weak_import));
+extern volatile uint8_t native_keyboard_last_frame[16] __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -520,7 +533,7 @@ static void handleSetup() {
             gDtr[0] = on;
             if (on && !prev) {
                 gCmdLen = 0; gCmdDiscard = false;
-                conPrint("\r\n[YUDI-CDC] console attached (commands: help, stats, dmesg, reboot fastboot)\r\n");
+                conPrint("\r\n[YUDI-CDC] console attached (commands: help, stats, clocks, touch, kbd, dmesg, reboot fastboot)\r\n");
             }
         } else if (wIdx == 2u) {
             const bool prev = gDtr[1];
@@ -549,10 +562,26 @@ static void handleSetup() {
     else statusStage(gStatusDep);
 }
 
+static int parseIntList(const char *s, int32_t *out, int maxN) {
+    int n = 0;
+    while (*s && n < maxN) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        bool neg = false;
+        if (*s == '-') { neg = true; ++s; }
+        else if (*s == '+') { ++s; }
+        if (*s < '0' || *s > '9') break;
+        int32_t v = 0;
+        while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
+        out[n++] = neg ? -v : v;
+    }
+    return n;
+}
+
 static void handleConsoleCmd(const char *cmd) {
-    char buf[256];
+    char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dmesg | reboot fastboot | reboot fastboot now\r\n");
     } else if (!strcmp(cmd, "stats")) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
@@ -565,6 +594,84 @@ static void handleConsoleCmd(const char *cmd) {
                  gCore.r(gTxFifoSiz(0)) & 0xffffu, gCore.r(gTxFifoSiz(1)) & 0xffffu,
                  gCore.r(gTxFifoSiz(2)) & 0xffffu, gCore.r(gTxFifoSiz(3)) & 0xffffu, gfsr, cbfsr);
         conPrint(buf);
+    } else if (!strcmp(cmd, "clocks")) {
+        static char cbuf[1536];
+        if (sheng_cpufreq_snapshot_text) {
+            cbuf[0] = 0;
+            (void)sheng_cpufreq_snapshot_text(cbuf, sizeof(cbuf));
+            conPrint(cbuf);
+        } else {
+            conPrint("cpufreq: unavailable\r\n");
+        }
+        if (&native_gpu_perf_vote) {
+            const uint32_t dcvsOn = &native_gpu_dcvs ? native_gpu_dcvs[0] : 0u;
+            const uint32_t dcvsLvl = &native_gpu_dcvs ? native_gpu_dcvs[1] : 0u;
+            const uint32_t dcvsBusy = &native_gpu_dcvs ? native_gpu_dcvs[4] : 0u;
+            snprintf(buf, sizeof(buf), "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u dcvs_busy=%u%%\r\n",
+                     native_gpu_perf_vote[0], native_gpu_perf_vote[1], dcvsOn, dcvsLvl, dcvsBusy);
+            conPrint(buf);
+        }
+        if (&native_thermal_now && &native_thermal_info) {
+            snprintf(buf, sizeof(buf), "thermal st=%u samp=%u d0=%d d1=%d d2=%d cpuss=%d gpu=%d other=%d (mC)\r\n",
+                     native_thermal_info[0], native_thermal_info[1],
+                     native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
+                     native_thermal_now[3], native_thermal_now[4], native_thermal_now[6]);
+            conPrint(buf);
+        }
+    } else if (!strcmp(cmd, "touch")) {
+        if (yudi_touch_get_info) {
+            (void)yudi_touch_get_info(buf, sizeof(buf));
+            conPrint(buf);
+        } else {
+            conPrint("touch: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "touch cal ", 10)) {
+        int32_t v[5] = {1, 1000, 1000, 0, 0};
+        if (yudi_touch_set_cal && parseIntList(cmd + 10, v, 5) == 5) {
+            yudi_touch_set_cal((uint32_t)v[0], (uint32_t)v[1], (uint32_t)v[2], v[3], v[4]);
+            if (yudi_touch_get_info) { (void)yudi_touch_get_info(buf, sizeof(buf)); conPrint(buf); }
+        } else {
+            conPrint("usage: touch cal <rot> <sx> <sy> <ox> <oy>\r\n");
+        }
+    } else if (!strncmp(cmd, "touch span ", 11)) {
+        int32_t v[2] = {18000, 28800};
+        if (yudi_touch_set_span && parseIntList(cmd + 11, v, 2) == 2) {
+            yudi_touch_set_span((uint32_t)v[0], (uint32_t)v[1]);
+            if (yudi_touch_get_info) { (void)yudi_touch_get_info(buf, sizeof(buf)); conPrint(buf); }
+        } else {
+            conPrint("usage: touch span <spanX> <spanY>\r\n");
+        }
+    } else if (!strcmp(cmd, "touch reset")) {
+        if (yudi_touch_reset_extent) yudi_touch_reset_extent();
+        conPrint("touch extent reset\r\n");
+    } else if (!strcmp(cmd, "kbd")) {
+        if (&native_keyboard_stats) {
+            snprintf(buf, sizeof(buf),
+                     "kbd st=%d det=%d eng=0x%x rom=0x%x irq=%d fr=%d rep=0x%x att=0x%x hall=0x%x en=%d i2c_err=%d se_irq=%d last_err=0x%x cmd=%d auth=0x%x\r\n",
+                     native_keyboard_stats[0], native_keyboard_stats[1], native_keyboard_stats[2], native_keyboard_stats[3],
+                     native_keyboard_stats[5], native_keyboard_stats[6], native_keyboard_stats[7], native_keyboard_stats[8],
+                     native_keyboard_stats[9], native_keyboard_stats[10], native_keyboard_stats[11], native_keyboard_stats[12],
+                     native_keyboard_stats[13], native_keyboard_stats[14], native_keyboard_stats[15]);
+            conPrint(buf);
+        }
+        if (&native_keyboard_hid_stats && &native_keyboard_touch_range) {
+            snprintf(buf, sizeof(buf),
+                     "kbd_hid start=%d in=%d fail=%d out=%d feat=%d err=0x%x tp_range=[%d..%d, %d..%d]\r\n",
+                     native_keyboard_hid_stats[0], native_keyboard_hid_stats[1], native_keyboard_hid_stats[2],
+                     native_keyboard_hid_stats[3], native_keyboard_hid_stats[4], native_keyboard_hid_stats[5],
+                     native_keyboard_touch_range[0], native_keyboard_touch_range[1],
+                     native_keyboard_touch_range[2], native_keyboard_touch_range[3]);
+            conPrint(buf);
+        }
+        if (&native_keyboard_last_frame) {
+            snprintf(buf, sizeof(buf),
+                     "kbd_frame=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+                     native_keyboard_last_frame[0], native_keyboard_last_frame[1], native_keyboard_last_frame[2], native_keyboard_last_frame[3],
+                     native_keyboard_last_frame[4], native_keyboard_last_frame[5], native_keyboard_last_frame[6], native_keyboard_last_frame[7],
+                     native_keyboard_last_frame[8], native_keyboard_last_frame[9], native_keyboard_last_frame[10], native_keyboard_last_frame[11],
+                     native_keyboard_last_frame[12], native_keyboard_last_frame[13], native_keyboard_last_frame[14], native_keyboard_last_frame[15]);
+            conPrint(buf);
+        }
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;
     } else if (!strcmp(cmd, "reboot fastboot")) {

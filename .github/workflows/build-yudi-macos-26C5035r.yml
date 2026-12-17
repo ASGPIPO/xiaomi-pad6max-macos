@@ -296,8 +296,10 @@ jobs:
                "gColdConfig.chip_id = 0x07030002;"),
               ("gVoteInputs.chip_id = 0x43050a01;",
                "gVoteInputs.chip_id = 0x07030002;"),
-              ("constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};",
-               "constexpr uint32_t kGpuMHz[9] = {0, 220, 317, 439, 515, 580, 645, 710, 765};"),
+              ("constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};\nconstexpr unsigned kGpuTop = 8;",
+               "constexpr uint32_t kGpuMHz[12] = {0, 220, 317, 439, 515, 580, 645, 710, 765, 815, 862, 900};\nconstexpr unsigned kGpuTop = 11;"),
+              ("for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}",
+               "for (unsigned l = 1; l <= kGpuTop; ++l) {if (l <= 8) native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}"),
               ("void setRow(unsigned slot, const char *text) {\n",
                "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n"),
               ("    IOSleep(10000);\n    native_gpu_power_stage = 1;",
@@ -412,7 +414,6 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_errors = 0;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t vt_host_error_stage = 0;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile int32_t vt_host_error_value = 0;\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_level_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_board_clock_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_video_probe(void) {}\n"
@@ -421,14 +422,12 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_keyboard_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_sleep_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_dpu_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_stats[20];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_pipes[54];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t native_dpu_more[40];\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) int sheng_thermal_boost_snapshot(void *out) { (void)out; return 0; }\n"
                   "static volatile uint32_t yudi_apps_smmu_held;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sm8550_apps_smmu_unlock(void) { __atomic_store_n(&yudi_apps_smmu_held, 0u, __ATOMIC_RELEASE); }\n"
