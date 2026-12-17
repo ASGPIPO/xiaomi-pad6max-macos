@@ -431,6 +431,11 @@ jobs:
                   "static volatile uint32_t yudi_apps_smmu_held;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sm8550_apps_smmu_unlock(void) { __atomic_store_n(&yudi_apps_smmu_held, 0u, __ATOMIC_RELEASE); }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) { *reg = (*reg & ~clear) | set; __asm__ volatile(\"dsb sy\" ::: \"memory\"); return 1; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_keyboard_attached(int on) { (void)on; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) int sheng_devauth_offline_token(const uint8_t *u, const uint8_t *c, uint8_t *t) { (void)u;(void)c;(void)t; return -1; }\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_thermal_level_tick(void) {}\n"
+                  "__attribute__((weak, visibility(\"hidden\"))) volatile uint32_t sheng_thermal_pressure_level = 0;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\n",
                   encoding="utf-8",
               )
