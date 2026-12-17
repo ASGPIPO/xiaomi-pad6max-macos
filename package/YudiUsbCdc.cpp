@@ -56,6 +56,10 @@ extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_touch_range[4] __attribute__((weak_import));
 extern volatile uint8_t native_keyboard_last_frame[16] __attribute__((weak_import));
+extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
+extern volatile uint32_t native_dpu_pipes[54] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -670,6 +674,33 @@ static void handleConsoleCmd(const char *cmd) {
                      native_keyboard_last_frame[4], native_keyboard_last_frame[5], native_keyboard_last_frame[6], native_keyboard_last_frame[7],
                      native_keyboard_last_frame[8], native_keyboard_last_frame[9], native_keyboard_last_frame[10], native_keyboard_last_frame[11],
                      native_keyboard_last_frame[12], native_keyboard_last_frame[13], native_keyboard_last_frame[14], native_keyboard_last_frame[15]);
+            conPrint(buf);
+        }
+    } else if (!strcmp(cmd, "dpu")) {
+        if (&native_dpu_stats) {
+            const uint32_t fr = native_dpu_stats[6] - native_dpu_stats[5];
+            const uint32_t us = native_dpu_stats[18], per = native_dpu_stats[19];
+            snprintf(buf, sizeof(buf),
+                     "dpu st=%u ver=0x%x intf1_en=%u fr=%u/%uus per=%uus (%uHz) vsync=%u\r\n",
+                     native_dpu_stats[0], native_dpu_stats[1], native_dpu_stats[2],
+                     fr, us, per, per ? (1000000u / per) : 0u, native_dpu_stats[8]);
+            conPrint(buf);
+        }
+        if (&native_dpu_pipes) {
+            snprintf(buf, sizeof(buf),
+                     "pipes vig0=(%x@%x str=%x fmt=%x) vig1=(%x@%x str=%x fmt=%x) fb=%x ctl0=(lm=%x fl=%x intf=%x)\r\n",
+                     native_dpu_pipes[0], native_dpu_pipes[1], native_dpu_pipes[2], native_dpu_pipes[3],
+                     native_dpu_pipes[4], native_dpu_pipes[5], native_dpu_pipes[6], native_dpu_pipes[7],
+                     native_dpu_pipes[40], native_dpu_pipes[42], native_dpu_pipes[43], native_dpu_pipes[44]);
+            conPrint(buf);
+        }
+        if (&native_legacy_formats && &native_legacy_swapstat) {
+            snprintf(buf, sizeof(buf),
+                     "disp fmt=[%u,%u,%u,%u,%u,%u] swap=[sub=%u cp=%u fl=%u lat=%u]\r\n",
+                     native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
+                     native_legacy_formats[3], native_legacy_formats[4], native_legacy_formats[5],
+                     native_legacy_swapstat[0], native_legacy_swapstat[7],
+                     native_legacy_swapstat[9], native_legacy_swapstat[10]);
             conPrint(buf);
         }
     } else if (!strcmp(cmd, "dmesg")) {

@@ -734,9 +734,39 @@ kbp_repls = [
      '    wr32(kb->gccVote.va, 0x018u, rd32(kb->gccVote.va, 0x018u) | 1u);'),
     ('            const uint32_t v = rd32((reg >> 12) == 0x1e ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);',
      '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);'),
+    ('    for (unsigned i = 0; i < 2000; ++i) {\n'
+     '        bool running = true;\n'
+     '        for (uint32_t reg : kHalts) {\n'
+     '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);\n'
+     '            if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) running = false;\n'
+     '        }\n'
+     '        if (running) return true;\n'
+     '        IODelay(10);\n'
+     '    }',
+     '    const uintptr_t rcg = kb->gcc1e.va + (kRcg & 0xfff);\n'
+     '    const uint32_t dfsr = rd32(rcg, TB_RCG_DFSR_CMD);\n'
+     '    if (!(dfsr & 1u)) {\n'
+     '        // ABL never initializes QUP1 SE5 DFS; explicitly select XO 19.2 MHz on RCG 0x28618.\n'
+     '        wr32(rcg, TB_RCG_CFG, (rd32(rcg, TB_RCG_CFG) & ~0x371fu) | 1u);\n'
+     '        wr32(rcg, TB_RCG_CMD, rd32(rcg, TB_RCG_CMD) | 1u);\n'
+     '        for (unsigned j = 0; j < 500 && (rd32(rcg, TB_RCG_CMD) & 1u); ++j) IODelay(10);\n'
+     '    }\n'
+     '    IOLog("[YUDI-KBD] rcg dfsr=0x%x cmd=0x%x cfg=0x%x\\n", dfsr, rd32(rcg, TB_RCG_CMD), rd32(rcg, TB_RCG_CFG));\n'
+     '    for (unsigned i = 0; i < 2000; ++i) {\n'
+     '        bool running = true;\n'
+     '        for (uint32_t reg : kHalts) {\n'
+     '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);\n'
+     '            if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) running = false;\n'
+     '        }\n'
+     '        if (running) return true;\n'
+     '        IODelay(10);\n'
+     '    }'),
     ('    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;',
      '    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;\n'
-     '    IOLog("[YUDI-KBD] se=0xa94000 proto=0x%x dfs=%u khz=%u clkcfg=0x%x\\n", proto, level, kb->khz, rd32(se, GENI_CLK_CFG));'),
+     '    const uint32_t dfsrBus = rd32(rcg, TB_RCG_DFSR_CMD);\n'
+     '    if (!(dfsrBus & 1u)) level = 0; // direct 19.2 MHz XO RCG enabled in setupClocks\n'
+     '    IOLog("[YUDI-KBD] se=0xa94000 proto=0x%x dfsr=0x%x dfs=%u khz=%u clkcfg=0x%x ios=0x%x irq=%u st=%u\\n",\n'
+     '          proto, dfsrBus, level, kb->khz, rd32(se, GENI_CLK_CFG), rd32(se, 0x908u), level(PinIrq) ? 1u : 0u, level(PinStatus) ? 1u : 0u);'),
     ('template <typename Start> int transfer(Start start, uint32_t bytes) {\n'
      '    Keyboard *kb = gKb;\n'
      '    const uint32_t ms = 10 + bytes * 9 * 2 / kb->khz;\n'
@@ -914,8 +944,9 @@ kbp_repls = [
      '            for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
      '            native_keyboard_stats[3] = (int32_t)((uint32_t)kb->frame[0] | ((uint32_t)kb->frame[2] << 8) | ((uint32_t)kb->frame[3] << 16) | ((uint32_t)kb->frame[7] << 24));\n'
      '        }\n'
-     '        IOLog("[YUDI-KBD] probe try=%u wr=%d rd=%d f=%02x %02x %02x %02x %02x %02x %02x %02x\\n",\n'
-     '              tries, wr ? 1 : 0, rd ? 1 : 0, kb->frame[0], kb->frame[1], kb->frame[2], kb->frame[3],\n'
+     '        IOLog("[YUDI-KBD] probe try=%u wr=%d rd=%d err=0x%x ios=0x%x f=%02x %02x %02x %02x %02x %02x %02x %02x\\n",\n'
+     '              tries, wr ? 1 : 0, rd ? 1 : 0, (unsigned)native_keyboard_stats[13], rd32(kb->se.va, 0x908u),\n'
+     '              kb->frame[0], kb->frame[1], kb->frame[2], kb->frame[3],\n'
      '              kb->frame[4], kb->frame[5], kb->frame[6], kb->frame[7]);\n'
      '        if (wr && rd && (kb->frame[0] == 0x57 || kb->frame[0] == 0x32)) { probed = true; break; }\n'
      '        IOSleep(40);\n'
@@ -1032,6 +1063,13 @@ kbp_repls = [
      '    case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:\n'
      '        if (!kb->attached) attachCover();\n'
      '        if (kb->hid && kb->inputEnabled) {'),
+    ('    bool recover() const {\n'
+     '        Keyboard *kb = gKb;\n'
+     '        ++kb->reloads;',
+     '    bool recover() const {\n'
+     '        Keyboard *kb = gKb;\n'
+     '        if (kb->reloads >= 3) { IOSleep(5000); return false; }\n'
+     '        ++kb->reloads;'),
     ('    unsigned khz = 1000, backlight = 0;',
      '    unsigned khz = 100, backlight = 0;'),
 ]
@@ -2133,7 +2171,14 @@ th_src.write_text(th_txt)
 
 compile_cpp(cf_src, CF_OUT / 'CpuFreqProbe.o', ('-I', str(CF_OUT), '-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
 compile_cpp(th_src, CF_OUT / 'ThermalProbe.o', ('-I', str(CF_OUT), '-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
-print('CpuFreq+Thermal: compiled SM8475 3-cluster EPSS governor (4xA510 + 3xA710 + 1xX2) + L3 DCVS + 2xTSENS v2')
+
+# SM8475 (yudi) DPU 8.0 read-only timing & pipe inspector (DisplayTimingProbe.cpp, dpu=1/2)
+dpu_src = CF_OUT / 'DisplayTimingProbe.cpp'
+dpu_txt = (KITS / 'DisplayTimingProbe.cpp').read_text()
+require('IOSleep(150000);' in dpu_txt, 'DisplayTimingProbe.cpp missing IOSleep(150000)')
+dpu_src.write_text(dpu_txt.replace('IOSleep(150000);', 'IOSleep(15000);', 1))
+compile_cpp(dpu_src, CF_OUT / 'DisplayTimingProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
+print('CpuFreq+Thermal+DPU: compiled SM8475 3-cluster EPSS governor + L3 DCVS + 2xTSENS v2 + DPU 8.0 inspector')
 
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -2150,7 +2195,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', bl_late,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',
-     CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o'])
+     CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
