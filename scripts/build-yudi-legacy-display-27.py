@@ -766,7 +766,7 @@ kbp_repls = [
      '    const uint32_t dfsrBus = rd32(rcg, TB_RCG_DFSR_CMD);\n'
      '    if (!(dfsrBus & 1u)) level = 0; // direct 19.2 MHz XO RCG enabled in setupClocks\n'
      '    IOLog("[YUDI-KBD] se=0xa94000 proto=0x%x dfsr=0x%x dfs=%u khz=%u clkcfg=0x%x ios=0x%x irq=%u st=%u\\n",\n'
-     '          proto, dfsrBus, level, kb->khz, rd32(se, GENI_CLK_CFG), rd32(se, 0x908u), level(PinIrq) ? 1u : 0u, level(PinStatus) ? 1u : 0u);'),
+     '          proto, dfsrBus, level, kb->khz, rd32(se, GENI_CLK_CFG), rd32(se, 0x908u), rd32(pin(PinIrq), kIo) & 1u, rd32(pin(PinStatus), kIo) & 1u);'),
     ('template <typename Start> int transfer(Start start, uint32_t bytes) {\n'
      '    Keyboard *kb = gKb;\n'
      '    const uint32_t ms = 10 + bytes * 9 * 2 / kb->khz;\n'
