@@ -234,7 +234,11 @@ jobs:
               ("           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK;",
                "           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK || off == GPB_CC_XO_RCGR || off == GPB_CC_XO_RCGR + 4 || off == GPB_CC_HUB_AON_CLK || off == GPB_CC_CAPE_PROBE_REG;"),
               ("    base[(bank0 + 0x4) / 4] = 0x301;",
-               "    base[(bank0 + 0x4) / 4] = 0x32b;"),
+               "    { uint32_t yActlr = 0x301u; PE_parse_boot_argn(\"gpu-actlr\", &yActlr, sizeof yActlr); base[(bank0 + 0x4) / 4] = yActlr; }"),
+              ("    gActlrSet = base[(bank0 + 0x4) / 4];",
+               "    gActlrSet = base[(bank0 + 0x4) / 4];\n    IOLog(\"[YUDI-GPU-ACTLR] pre=0x%x set=0x%x sacr=0x%x\\n\", gActlr, gActlrSet, gSacr);"),
+              ("    coherenceProbe(vm);",
+               "    coherenceProbe(vm);\n    IOLog(\"[YUDI-GPU-COH] %s | %s\\n\", native_gpu_coherence_row, native_gpu_walk_row);"),
               ("    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);",
                "    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);\n    for (uint32_t qi = 0; qi < 4; ++qi) gpuWr(0x3c03u + qi, 0x00071620u);"),
               ("    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);",
@@ -305,7 +309,15 @@ jobs:
               assert old in ptxt, f"GpuPowerProbe.cpp missing: {old}"
               ptxt = ptxt.replace(old, new, 1)
           gpp.write_text(ptxt)
-          print("Patched GpuPowerBoard.h and GpuPowerProbe.cpp for SM8475 Adreno 730v3")
+          # Allow gpu-maint-all=1 to force CPU cache clean/invalidate even on IO-coherent mappings
+          # without disabling NativeAdrenoParamsOwnedCoherent (which metal2vulkan requires).
+          vm_cpp = Path("UniXNU/drivers/Adreno740/NativeAdrenoVm.cpp")
+          vm_txt = vm_cpp.read_text()
+          old_cm = "static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}"
+          new_cm = "static bool maintainAll();\nstatic bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent && !maintainAll();}"
+          assert old_cm in vm_txt, "NativeAdrenoVm.cpp missing coherentMapping"
+          vm_cpp.write_text(vm_txt.replace(old_cm, new_cm, 1))
+          print("Patched GpuPowerBoard.h, GpuPowerProbe.cpp (ACTLR=0x301 CPRE=0 + COH log), and NativeAdrenoVm.cpp (gpu-maint-all override)")
           PY
 
           cat > yudi-device/package/BootDiagExport.c <<'C'
