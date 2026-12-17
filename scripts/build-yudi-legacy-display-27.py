@@ -218,6 +218,16 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+# SM8475 (yudi): DPU 8.0 MDP range is 0xae01000+0x83000 (capep.dts 0xae00000+0x84000) and boot stride is 2880*4 = 0x2d00.
+nld_src = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+nld_txt = nld_src.read_text()
+if 'kBootStride=0x2fa0;' in nld_txt:
+    nld_txt = nld_txt.replace('kBootStride=0x2fa0;', 'kBootStride=0x2d00;', 1)
+require('kBootStride=0x2d00;' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi kBootStride=0x2d00')
+if 'IODeviceMemory::withRange(0xae01000,0x8f000);' in nld_txt:
+    nld_txt = nld_txt.replace('IODeviceMemory::withRange(0xae01000,0x8f000);', 'IODeviceMemory::withRange(0xae01000,0x83000);', 1)
+require('IODeviceMemory::withRange(0xae01000,0x83000);' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi MDP range 0x83000')
+nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 obj = OUT / 'NativeLegacyDisplay.o'
@@ -657,7 +667,7 @@ kbp_src = KBD_OUT / 'KeyboardProbe.cpp'
 kbp_txt = (KITS / 'KeyboardProbe.cpp').read_text()
 kbp_repls = [
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
-     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; }\n'
+     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; }\n'
      'static unsigned gKbdUseHall = 0;\n'
      'static bool gKbdProbed = false;'),
     ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
@@ -715,15 +725,33 @@ kbp_repls = [
      '    setOutput(PinSleep, false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // output low, pull-down\n'
      '    wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull\n'
      '    wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found\n'
+     '    // Sample SDA/SCL as plain GPIO input with pull-up before switching to QUP13 func 1.\n'
+     '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 3u);\n'
+     '    IODelay(50);\n'
+     '    native_keyboard_diag[4] = (rd32(pin(PinSda), kIo) & 1u) | ((rd32(pin(PinScl), kIo) & 1u) << 1);\n'
      '    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 3u | (1u << 2));           // qup13 (func 1), pull-up, 2 mA\n'
      '    if (gKbdUseHall) for (PinIndex i : kHallPins) wr32(pin(i), kCtl, 3u);     // input, pull-up\n'
-     '    IOLog("[YUDI-KBD] pins ok hall=%u\\n", gKbdUseHall);\n'
+     '    IOLog("[YUDI-KBD] pins ok hall=%u gpio_i2c=0x%x\\n", gKbdUseHall, native_keyboard_diag[4]);\n'
      '    return true;\n'
      '}'),
     ('bool setupRails() {\n',
      'bool setupRails() {\n'
      '    unsigned wantRails = 0;\n'
-     '    if (!PE_parse_boot_argn("keyboard-rails", &wantRails, sizeof wantRails) || !wantRails) return true;\n'),
+     '    if (!PE_parse_boot_argn("keyboard-rails", &wantRails, sizeof wantRails) || !wantRails) { native_keyboard_diag[11] = 0; return true; }\n'
+     '    native_keyboard_diag[11] = 1;\n'),
+    ('    for (unsigned i = 0; i < 2; ++i) {\n'
+     '        send(res[i].address + 8, 7);\n'
+     '        send(res[i].address, rails[i].millivolts);\n'
+     '        send(res[i].address + 4, 1);\n'
+     '    }\n'
+     '    return true;',
+     '    for (unsigned i = 0; i < 2; ++i) {\n'
+     '        send(res[i].address + 8, 7);\n'
+     '        send(res[i].address, rails[i].millivolts);\n'
+     '        send(res[i].address + 4, 1);\n'
+     '    }\n'
+     '    native_keyboard_diag[11] = 2;\n'
+     '    return true;'),
     ('    const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};',
      '    const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldoc12", 1800}, {"ldoc13", 3296}};'),
     ('    if (!mapRegion(kGcc, 0x1000, kb->gccLow) || !mapRegion(kGcc + 0x1e000, 0x1000, kb->gcc1e) ||\n'
@@ -746,27 +774,31 @@ kbp_repls = [
      '    const uintptr_t rcg = kb->gcc1e.va + (kRcg & 0xfff);\n'
      '    const uint32_t dfsr = rd32(rcg, TB_RCG_DFSR_CMD);\n'
      '    if (!(dfsr & 1u)) {\n'
-     '        // ABL never initializes QUP1 SE5 DFS; explicitly select XO 19.2 MHz on RCG 0x28618.\n'
+     '        // ABL never initializes QUP1 SE5 DFS; explicitly select XO 19.2 MHz + ROOT_EN on RCG 0x28618.\n'
      '        wr32(rcg, TB_RCG_CFG, (rd32(rcg, TB_RCG_CFG) & ~0x371fu) | 1u);\n'
-     '        wr32(rcg, TB_RCG_CMD, rd32(rcg, TB_RCG_CMD) | 1u);\n'
+     '        wr32(rcg, TB_RCG_CMD, rd32(rcg, TB_RCG_CMD) | 3u);\n'
      '        for (unsigned j = 0; j < 500 && (rd32(rcg, TB_RCG_CMD) & 1u); ++j) IODelay(10);\n'
      '    }\n'
-     '    IOLog("[YUDI-KBD] rcg dfsr=0x%x cmd=0x%x cfg=0x%x\\n", dfsr, rd32(rcg, TB_RCG_CMD), rd32(rcg, TB_RCG_CFG));\n'
+     '    native_keyboard_diag[5] = rd32(rcg, TB_RCG_CMD);\n'
+     '    native_keyboard_diag[6] = rd32(rcg, TB_RCG_CFG);\n'
+     '    IOLog("[YUDI-KBD] rcg dfsr=0x%x cmd=0x%x cfg=0x%x\\n", dfsr, native_keyboard_diag[5], native_keyboard_diag[6]);\n'
      '    for (unsigned i = 0; i < 2000; ++i) {\n'
      '        bool running = true;\n'
      '        for (uint32_t reg : kHalts) {\n'
      '            const uint32_t v = rd32((reg >> 12) == 0x28 ? kb->gcc1e.va : kb->gcc23.va, reg & 0xfff);\n'
      '            if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) running = false;\n'
      '        }\n'
-     '        if (running) return true;\n'
+     '        if (running) { native_keyboard_diag[7] = rd32(kb->gcc1e.va, 0x610u); return true; }\n'
      '        IODelay(10);\n'
-     '    }'),
+     '    }\n'
+     '    native_keyboard_diag[7] = rd32(kb->gcc1e.va, 0x610u);'),
     ('    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;',
      '    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;\n'
      '    const uint32_t dfsrBus = rd32(rcg, TB_RCG_DFSR_CMD);\n'
      '    if (!(dfsrBus & 1u)) level = 0; // direct 19.2 MHz XO RCG enabled in setupClocks\n'
+     '    native_keyboard_diag[0] = rd32(se, 0x908u);\n'
      '    IOLog("[YUDI-KBD] se=0xa94000 proto=0x%x dfsr=0x%x dfs=%u khz=%u clkcfg=0x%x ios=0x%x irq=%u st=%u\\n",\n'
-     '          proto, dfsrBus, level, kb->khz, rd32(se, GENI_CLK_CFG), rd32(se, 0x908u), rd32(pin(PinIrq), kIo) & 1u, rd32(pin(PinStatus), kIo) & 1u);'),
+     '          proto, dfsrBus, level, kb->khz, rd32(se, GENI_CLK_CFG), native_keyboard_diag[0], rd32(pin(PinIrq), kIo) & 1u, rd32(pin(PinStatus), kIo) & 1u);'),
     ('template <typename Start> int transfer(Start start, uint32_t bytes) {\n'
      '    Keyboard *kb = gKb;\n'
      '    const uint32_t ms = 10 + bytes * 9 * 2 / kb->khz;\n'
@@ -802,6 +834,12 @@ kbp_repls = [
      '    const uint32_t ms = 25 + bytes * 9 * 3 / (kb->khz ? kb->khz : 100);\n'
      '    // Pure polling GENI I2C transfer: avoids level-triggered SPI 358 / TLMM SPI 208 IRQ storms on SM8475.\n'
      '    wr32(kb->se.va, GENI_SE_IRQ_EN, 0);\n'
+     '    if (rd32(kb->se.va, 0x40u) & 1u) {\n'
+     '        wr32(kb->se.va, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);\n'
+     '        IODelay(200);\n'
+     '        if (rd32(kb->se.va, 0x40u) & 1u) { wr32(kb->se.va, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT); IODelay(200); }\n'
+     '    }\n'
+     '    wr32(kb->se.va, GENI_M_IRQ_CLEAR, 0xffffffffu);\n'
      '    if (start(&kb->bus)) {bump(11); return GeniFailed;}\n'
      '    int result = GeniPending;\n'
      '    for (unsigned step = 0; step < 3 && result == GeniPending; ++step) {\n'
@@ -809,6 +847,7 @@ kbp_repls = [
      '        while (result == GeniPending) {\n'
      '            const uint32_t st = rd32(kb->se.va, GENI_M_IRQ_STATUS);\n'
      '            if (st) {\n'
+     '                if (!native_keyboard_diag[8]) native_keyboard_diag[8] = st;\n'
      '                wr32(kb->se.va, GENI_M_IRQ_CLEAR, st);\n'
      '                result = geni_i2c_event(&kb->bus, st);\n'
      '                bump(12);\n'
@@ -822,7 +861,9 @@ kbp_repls = [
      '    }\n'
      '    if (result != GeniDone) {\n'
      '        bump(11);\n'
-     '        native_keyboard_stats[13] = (int32_t)(kb->bus.error | (kb->bus.error_status << 8));\n'
+     '        const uint32_t errVal = (uint32_t)(kb->bus.error | (kb->bus.error_status << 8));\n'
+     '        if (!native_keyboard_diag[9]) native_keyboard_diag[9] = errVal;\n'
+     '        native_keyboard_stats[13] = (int32_t)errVal;\n'
      '    }\n'
      '    return result == GeniPending ? GeniFailed : result;\n'
      '}'),
@@ -931,6 +972,17 @@ kbp_repls = [
      '    IOSleep(60);\n'
      '    setOutput(PinSleep, true);\n'
      '    IOSleep(30);\n'
+     '    native_keyboard_diag[1] = rd32(kb->se.va, 0x908u);\n'
+     '    native_keyboard_diag[3] = (rd32(pin(PinSda), kIo) & 1u) | ((rd32(pin(PinScl), kIo) & 1u) << 1) |\n'
+     '        ((rd32(pin(PinIrq), kIo) & 1u) << 2) | ((rd32(pin(PinStatus), kIo) & 1u) << 3) |\n'
+     '        ((rd32(pin(PinReset), kIo) & 1u) << 4) | ((rd32(pin(PinSleep), kIo) & 1u) << 5);\n'
+     '    // Also probe 2-byte WN8030_ROM_ID (0x5c, 0x04 -> read 0x5c) to distinguish boot-ROM vs internal-flash mode.\n'
+     '    if (romWrite(WN8030_ROM_ID)) {\n'
+     '        const int rid = romRead();\n'
+     '        native_keyboard_diag[10] = (rid >= 0) ? (0x100u | (uint32_t)(rid & 0xff)) : 0xeeu;\n'
+     '    } else {\n'
+     '        native_keyboard_diag[10] = 0xffu;\n'
+     '    }\n'
      '    uint8_t verCmd[1 + WN8030_COMMAND_BYTES] = {};\n'
      '    verCmd[0] = WN8030_REG_WRITE;\n'
      '    verCmd[1] = 0x32; verCmd[2] = 0x00; verCmd[3] = 0x4f; verCmd[4] = 0x30; verCmd[5] = 0x80;\n'
@@ -951,6 +1003,7 @@ kbp_repls = [
      '        if (wr && rd && (kb->frame[0] == 0x57 || kb->frame[0] == 0x32)) { probed = true; break; }\n'
      '        IOSleep(40);\n'
      '    }\n'
+     '    native_keyboard_diag[2] = rd32(kb->se.va, 0x40u);\n'
      '    gKbdProbed = probed;\n'
      '    if (!probed) native_keyboard_stats[1] = 0x803;\n'
      '    return true;\n'
@@ -2173,10 +2226,16 @@ compile_cpp(cf_src, CF_OUT / 'CpuFreqProbe.o', ('-I', str(CF_OUT), '-I', str(KIT
 compile_cpp(th_src, CF_OUT / 'ThermalProbe.o', ('-I', str(CF_OUT), '-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
 
 # SM8475 (yudi) DPU 8.0 read-only timing & pipe inspector (DisplayTimingProbe.cpp, dpu=1/2)
+# SM8475 MDP range is 0xae01000+0x83000 and has 8 SSPP pipes (4 VIG + 4 DMA; no DMA4/DMA5 at 0x2c000/0x2e000).
 dpu_src = CF_OUT / 'DisplayTimingProbe.cpp'
 dpu_txt = (KITS / 'DisplayTimingProbe.cpp').read_text()
 require('IOSleep(150000);' in dpu_txt, 'DisplayTimingProbe.cpp missing IOSleep(150000)')
-dpu_src.write_text(dpu_txt.replace('IOSleep(150000);', 'IOSleep(15000);', 1))
+require('kMdpBytes = 0x8f000;' in dpu_txt, 'DisplayTimingProbe.cpp missing kMdpBytes')
+require('for (unsigned p = 0; p < 10; ++p) {' in dpu_txt, 'DisplayTimingProbe.cpp missing 10-pipe loop')
+dpu_txt = dpu_txt.replace('IOSleep(150000);', 'IOSleep(15000);', 1)
+dpu_txt = dpu_txt.replace('kMdpBytes = 0x8f000;', 'kMdpBytes = 0x83000;', 1)
+dpu_txt = dpu_txt.replace('for (unsigned p = 0; p < 10; ++p) {', 'for (unsigned p = 0; p < 8; ++p) {', 1)
+dpu_src.write_text(dpu_txt)
 compile_cpp(dpu_src, CF_OUT / 'DisplayTimingProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
 print('CpuFreq+Thermal+DPU: compiled SM8475 3-cluster EPSS governor + L3 DCVS + 2xTSENS v2 + DPU 8.0 inspector')
 

@@ -580,8 +580,26 @@ jobs:
               txt = native_ufs.read_text()
               txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
               txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")
+              # SM8475 (yudi): apps-smmu has 120 SMRs (120..127 are TZ-protected) and MDSS unsec display SID is 0x2800 (mask 0x402).
+              assert "const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255)" in txt, "NativeUfs.cpp missing dpu SMR groups bound"
+              txt = txt.replace("const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255)", "const unsigned groups = (idr0 & 255) > 120 ? 120 : (idr0 & 255)", 1)
+              assert "((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)" in txt, "NativeUfs.cpp missing dpu SID 0x1c00"
+              txt = txt.replace("((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)", "((smr ^ (0x2800U + 2 * k)) & 0x7fff & ~mask)", 1)
+              # Optional dpu-coherent=1 boot-arg for SM8475 dma-coherent MDSS (WB inner-shareable vs default NC).
+              assert "static uintptr_t gDpuLiveCb;" in txt, "NativeUfs.cpp missing gDpuLiveCb"
+              txt = txt.replace("static uintptr_t gDpuLiveCb;", "static uintptr_t gDpuLiveCb;\nstatic uint64_t gDpuAttrs = (1ULL << 10) | (1ULL << 6);", 1)
+              old_en_attrs = "  // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.\n  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);"
+              assert old_en_attrs in txt, "NativeUfs.cpp missing dpuEnable attrs"
+              txt = txt.replace(old_en_attrs,
+                  "  uint32_t dpuCoh = 0;\n  PE_parse_boot_argn (\"dpu-coherent\", &dpuCoh, sizeof (dpuCoh));\n  const uint64_t attrs = dpuCoh ? ((1ULL << 10) | (3ULL << 8) | (1ULL << 6)) : ((1ULL << 10) | (1ULL << 6));\n  gDpuAttrs = attrs;", 1)
+              old_mair = "  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable"
+              assert old_mair in txt, "NativeUfs.cpp missing dpuEnable MAIR"
+              txt = txt.replace(old_mair, "  write32 (cb, 0x38, dpuCoh ? 0xff : 0x44);           // MAIR attribute 0: NC or WB-RWA (dpu-coherent=1)", 1)
+              old_map_attrs = "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);\n  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {"
+              assert old_map_attrs in txt, "NativeUfs.cpp missing native_ufs_dpu_map attrs"
+              txt = txt.replace(old_map_attrs, "  const uint64_t attrs = gDpuAttrs;\n  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {", 1)
               native_ufs.write_text(txt)
-              print(f"Patched {native_ufs}")
+              print(f"Patched {native_ufs} (SM8475 UFS 0xe0 + DPU 0x2800/120 SMRs + dpu-coherent)")
           # SM8475 (yudi) apps-smmu@15000000: qcom,num-smr-override=0x78 (120), avoid TZ-protected top bank 56 (0x10e0)
           for smmu_h in smmu_files:
               stxt = smmu_h.read_text()

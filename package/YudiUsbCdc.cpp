@@ -56,8 +56,13 @@ extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_touch_range[4] __attribute__((weak_import));
 extern volatile uint8_t native_keyboard_last_frame[16] __attribute__((weak_import));
+extern volatile uint32_t native_keyboard_diag[12] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_pipes[54] __attribute__((weak_import));
+extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
+extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 }
@@ -676,6 +681,14 @@ static void handleConsoleCmd(const char *cmd) {
                      native_keyboard_last_frame[12], native_keyboard_last_frame[13], native_keyboard_last_frame[14], native_keyboard_last_frame[15]);
             conPrint(buf);
         }
+        if (&native_keyboard_diag) {
+            snprintf(buf, sizeof(buf),
+                     "kbd_diag ios=(%x,%x) se=%x pins=%x gi2c=%x rcg=(%x,%x) cbcr=%x irq0=%x err0=%x romId=%x rails=%u\r\n",
+                     native_keyboard_diag[0], native_keyboard_diag[1], native_keyboard_diag[2], native_keyboard_diag[3],
+                     native_keyboard_diag[4], native_keyboard_diag[5], native_keyboard_diag[6], native_keyboard_diag[7],
+                     native_keyboard_diag[8], native_keyboard_diag[9], native_keyboard_diag[10], native_keyboard_diag[11]);
+            conPrint(buf);
+        }
     } else if (!strcmp(cmd, "dpu")) {
         if (&native_dpu_stats) {
             const uint32_t fr = native_dpu_stats[6] - native_dpu_stats[5];
@@ -701,6 +714,23 @@ static void handleConsoleCmd(const char *cmd) {
                      native_legacy_formats[3], native_legacy_formats[4], native_legacy_formats[5],
                      native_legacy_swapstat[0], native_legacy_swapstat[7],
                      native_legacy_swapstat[9], native_legacy_swapstat[10]);
+            conPrint(buf);
+        }
+        if (&native_ufs_dpu_state && &native_ufs_dpu_smmu && &native_ufs_dpu_check) {
+            snprintf(buf, sizeof(buf),
+                     "dpu_smmu st=0x%x hdr=0x%x f0=(%x,%x,%x,%x,%x) chk=(%x,%x,%x,%x,%x)\r\n",
+                     native_ufs_dpu_state, native_ufs_dpu_smmu[0],
+                     native_ufs_dpu_smmu[4], native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],
+                     native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[9],
+                     native_ufs_dpu_check[0], native_ufs_dpu_check[1], native_ufs_dpu_check[2],
+                     native_ufs_dpu_check[3], native_ufs_dpu_check[4]);
+            conPrint(buf);
+        }
+        if (&native_legacy_direct) {
+            snprintf(buf, sizeof(buf),
+                     "direct fl=%u map=%u mfail=%u fb=%u slow=%u wait=%u\r\n",
+                     native_legacy_direct[0], native_legacy_direct[1], native_legacy_direct[2],
+                     native_legacy_direct[7], native_legacy_direct[3], native_legacy_direct[9]);
             conPrint(buf);
         }
     } else if (!strcmp(cmd, "dmesg")) {
