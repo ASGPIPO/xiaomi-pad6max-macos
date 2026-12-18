@@ -1,8 +1,8 @@
-# xiaomi-pad6max-macos (`v0.0.2`)
+# xiaomi-pad6max-macos (`v0.0.3`)
 
 **Xiaomi Pad 6 Max 14 (`yudi` / Qualcomm SM8475 / Snapdragon 8+ Gen 1) — Bare-Metal macOS 27.3 (`26C5035r`, XNU `12377.121.6`) Porting Lab**
 
-> **Release `v0.0.2` Baseline**: `Stage-4.12l + P0-1 Metal/OpenGL fix + P0-2 Dual KTZ8866 Native Backlight + vsync=120 + ethernet=1` (6 GiB RAM window, true 120 Hz zero-copy DPU 8.0 direct scanout, Adreno 730v3 Metal Turnip @ 862 MHz, Safari/Photos/Screen Sharing/Dynamic Wallpaper working, macOS native brightness slider & `AppleARMBacklight` driving dual KTZ8866 over QUP0 SE1/SE5, 8-core 4+3+1 EPSS CPUFreq, NT36532 touchscreen, Nanosic 803 magnetic keyboard & trackpad, dual-port polling USB-C CDC console + SSH + USB-C VNC bridge).
+> **Release `v0.0.3` Baseline**: `Stage-4.12m (10 GiB high span -> 9.43 GiB / 10.13 GB usable RAM) + P0-1 Metal/OpenGL fix + P0-2 Dual KTZ8866 Native Backlight + vsync=120 + ethernet=1` (0 B memory compression at idle, true 120 Hz zero-copy DPU 8.0 direct scanout, Adreno 730v3 Metal Turnip @ 862 MHz, Safari/Photos/Screen Sharing/Dynamic Wallpaper working, smooth flicker-free 11-bit hardware brightness slider over QUP0 SE1/SE5, 8-core 4+3+1 EPSS CPUFreq, NT36532 touchscreen, Nanosic 803 magnetic keyboard & trackpad, dual-port polling USB-C CDC console + SSH + USB-C VNC bridge).
 
 ---
 
@@ -15,22 +15,23 @@
 
 ---
 
-## `v0.0.2` 硬件与实测基线（Hardware Matrix & Benchmarks）
+## `v0.0.3` 硬件与实测基线（Hardware Matrix & Benchmarks）
 
-### 已打通与实测指标（实机 `yudi` 12 GB SKU，6 GiB RAM 窗口）
+### 已打通与实测指标（实机 `yudi` 12 GB SKU，10 GiB 高位单跨度窗口 → **`9.43 GiB` / `10.13 GB` 可用内存**）
 
 | 子系统 | 状态 | 实测数据与说明 |
 | :--- | :---: | :--- |
+| **可用内存（12 GB LPDDR5 实机）** | 正常 | `Stage-4.12m` 将 4 KiB 启动页表池扩至 `32` 页并开放整个干净高位 DRAM `[0x800000000, 0xA80000000)`（自动挖空 `HYP Reserved`），`hw.memsize = 10,125,049,856`（**`9.43 GiB` / `10.13 GB`**，较 6 GiB 窗口净增 `+66%`）；开机后纯空闲 **`4.26 GiB`**、内存压缩 **`0 B`** |
 | **显示管线（DPU 8.0.5 `0x80050000`）** | 正常 | `2880×1800` **真 120 Hz**（`per≈8.3 ms`），`NSScreen.maximumFramesPerSecond = 120`，**100% 零拷贝硬件直出**（`cp=0, fb=0, slow=0`，SMMU Bank 3 `0` fault）；无 VNC 实测桌面窗口拖拽 **`92.2 FPS`**、毛玻璃窗口拖拽 **`86.7 FPS`** |
-| **硬件背光（双 KTZ8866 @ QUP0 SE1 / SE5）** | 正常 | `Stage-4.12l` 接入原生 `AppleARMBacklight` / `corebrightnessd` / `DisplayServicesSetBrightness` 链路；轮询无中断风暴（空闲 CPU 0%），双芯片 11-bit (`0..2047`) 同步读写 0 错误，支持 Port 0 实时寄存器/TLMM 遥测（`backlight` / `backlight <n>` / `backlight kick`） |
+| **硬件背光（双 KTZ8866 @ QUP0 SE1 / SE5）** | 正常 | `Stage-4.12l/m` 接入原生 `AppleARMBacklight` / `corebrightnessd` / 系统亮度滑块；实机滑块肉眼验证 **1,421 次平滑调光无闪烁、4,904 次双芯片 I2C 0 错误**，拉到最低物理关背光，空闲 CPU 0% |
 | **GPU（Adreno 730v3 `0x07030002` + Metal Turnip）** | 正常 | 862 MHz (`gpu-perf=10`, `bw=9`)；防折叠 FP32 算力 **1,731.5 GFLOPS**（峰值 98.1%）；全屏合成 **398.3 FPS**；全屏 25-tap 毛玻璃 **294.6 FPS**；显存 Blit **51.21 GB/s**；**P0-1 已修复 OpenGL-on-Metal (`MTLGPUFamilyApple5`) 断言崩溃**，`CGLQueryRendererInfo err=0`，**Safari / Photos / 动态壁纸扩展 / 屏幕共享** 全部正常运行 |
 | **CPU（SM8475 4×A510 + 3×A710 + 1×X2）** | 正常 | 8 核全在线，3 簇 EPSS 调频（最高 `2.02 / 2.75 / 3.19 GHz` + L3 `1.80 GHz` + DDR Tier-2）；单核 `memcpy` `7.19–7.94 GB/s`（`14.4–15.8 GB/s R+W`）；8 核 SHA-256 `5,505 MB/s` |
-| **系统空闲功耗与调度** | 正常 | `Stage-4.12k2/l` 空闲 `kernel_task` 稳定在 **`5.8%–6.1%`**（`keyboard` 线程 `0.55%`），待机温度 `27.5–35.6 °C` |
-| **触摸屏（Novatek NT36532 SPI4）** | 正常 | `28800×18000` 1:1 精准映射（四角对称偏差 `3–6 mm` 正常指腹半径，插线/电池态一致，15 分钟静置 0 漂移）；支持 `touch-poll-ms=4` 250 Hz 活跃采样 |
-| **磁吸键盘 & 触控板（Nanosic 803 I2C）** | 可用 | `ShengKeyboardCover` (`5593:163`) 自动注册，实测 `1,915` 条 HID 报告 `0` 失败、`0` 丢键；打字存在约 `8–13 ms` 轻微延迟；触控板以相对指针+滚轮工作（无 Apple 原生多指手势） |
+| **系统空闲功耗与调度** | 正常 | 空闲 `kernel_task` 稳定在 **`5.8%–5.9%`**（`WindowServer 1.4%`，`keyboard` 线程 `0.55%`），待机温度 `27.5–35.6 °C` |
+| **触摸屏（Novatek NT36532 SPI4）** | 正常 | `28800×18000` 1:1 精准映射（四角对称偏差 `3–6 mm` 正常指腹半径，插线/电池态一致，15 分钟静置 0 漂移） |
+| **磁吸键盘 & 触控板（Nanosic 803 I2C）** | 可用 | `ShengKeyboardCover` (`5593:163`) 自动注册，实测 `1,915` 条 HID 报告 `0` 失败、`0` 丢键；触控板以相对指针+滚轮工作（无 Apple 原生多指手势） |
 | **USB-C 调试、网络与投屏** | 正常 | 自研轮询双口 USB2 CDC-ACM（Port 0 实时内核串口 + Port 1 直通本机 `sshd`），支持零按键 `reboot fastboot`、`ethernet=1`（`en0`），以及经 SSH 隧道 + [yudi_vnc_bridge.py](tools/yudi_vnc_bridge.py) 接入 macOS 原生屏幕共享（VNC） |
-| **存储与安全** | 正常 | Native UFS 持久化 APFS Data 卷（`data-persist=2`），SIP `enabled`，AMFI/CS 完整开启，SMMU 0 fault |
-| **下一阶段规划** | 开发中 | 250 Hz 触控验证（`touch-poll-ms=4`）、扩展可用物理内存（6 GiB → 8.7–9.4 GiB）、Wi-Fi 6 (WCN6855)、扬声器音频 (LPASS/ADSP)、电池电量计 (PM8350B)、Apple 原生多指触控手势。详见 [原生体验差距与路线图](docs/NATIVE_EXPERIENCE_GAP_AND_ROADMAP.md) |
+| **存储与安全** | 正常 | Native UFS 持久化 APFS Data 卷（`data-persist=2`，顺序读取 ~`1,275 MB/s`），SIP `enabled`，AMFI/CS 完整开启，SMMU 0 fault |
+| **下一阶段规划** | 开发中 | **ADSP + PMIC GLINK 真实电池电量（状态栏电量与充电状态）**、AudioReach 机身扬声器音频、WCN6855 Wi-Fi/BT、Apple 原生多指触控手势。详见 [原生体验差距与路线图](docs/NATIVE_EXPERIENCE_GAP_AND_ROADMAP.md) |
 
 ---
 

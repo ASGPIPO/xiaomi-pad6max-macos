@@ -1,0 +1,14 @@
+# Xiaomi Pad 6 Max 14 (yudi, 12 GB RAM SKU): expose full clean 10 GiB high DRAM
+# span [0x800000000, 0xA80000000) in UEFI MemoryMapLib.c while preserving
+# Qualcomm HYP Reserved [0x830000000, 0x840000000) as Reserv so DarwinBoot
+# records it in /chosen/darwinboot-memory-excluded (verified 9.43 GiB / 10.13 GB
+# usable in macOS 27.3 with 0 compressed bytes and T+18s first-try boot).
+--- a/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -51,5 +51,6 @@ gMemoryDescriptor[] = {
+   {"TZApps Reserved",    0xEA000000, 0x07400000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"DXE Heap",           0xF8000000, 0x07C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  {"High Bank Low",      0x800000000, 0x30000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+   {"HYP Reserved",       0x830000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+-  {"High Bank",          0x840000000, 0x180000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  {"High Bank",          0x840000000, 0x240000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},

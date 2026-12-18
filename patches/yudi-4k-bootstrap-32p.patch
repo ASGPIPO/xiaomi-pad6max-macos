@@ -1,0 +1,12 @@
+# Xiaomi Pad 6 Max 14 (yudi, 12 GB RAM SKU): expand native 4 KiB bootstrap
+# page-table pool from 16 -> 32 pages (2 L1 roots + 30 L2 tables = up to 14 GiB
+# single contiguous window), unlocking the clean 10 GiB high DRAM span
+# [0x800000000, 0xA80000000) with HYP Reserved automatically excluded.
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -118,5 +118,5 @@
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ /* Native 4 KiB: two roots plus L2 pages for up to 14 GiB single-span mapping. */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
+ #else /* defined(ARM_LARGE_MEMORY) */
