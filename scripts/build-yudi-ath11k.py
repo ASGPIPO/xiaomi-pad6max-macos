@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Build Linux v7.0.14 ath11k PCI/MHI for Xiaomi Pad 6 Max 14 (yudi, SM8475, QCA6490)
+using UniXNU's shared Wi-Fi ABI (nw_abi.h) targeting macOS 26/27 (arm64-apple-macos26.0).
+
+Zero proprietary firmware blobs are embedded; runtime firmware is read live
+from the device's own UFS modem_a FAT partition (image/qca6490/*).
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_llvm_tool(name: str) -> str:
+    for cand in (
+        Path('/opt/homebrew/opt/llvm/bin') / name,
+        Path('/usr/local/opt/llvm/bin') / name,
+        Path('/opt/local/bin') / f'{name}-mp-18',
+    ):
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise RuntimeError(f'Missing LLVM tool: {name} (install Homebrew llvm)')
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--linux', type=Path, required=True, help='Path to public Linux v7.0.x checkout')
+    p.add_argument('--shared', type=Path, required=True, help='Path to UniXNU Ath12kWifi shared ABI checkout')
+    p.add_argument('--output-dir', type=Path, required=True)
+    p.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    p.add_argument('--target', default='arm64e-apple-ios27.0')
+    a = p.parse_args()
+
+    linux = a.linux.resolve()
+    shared = a.shared.resolve()
+    out = a.output_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    source = linux / 'drivers/net/wireless/ath/ath11k'
+    if not (source / 'pci.c').is_file():
+        raise RuntimeError(f'Linux ath11k PCI sources missing under {source}')
+    for rel in ('include/nw_abi.h', 'shim/src/lx_rt.c', 'src/nw_sta.c', 'src/nw_mac80211.c'):
+        if not (shared / rel).is_file():
+            raise RuntimeError(f'UniXNU Ath12kWifi shared file missing: {shared / rel}')
+
+    gen = out / 'ath11k'
+    gen.mkdir(exist_ok=True)
+    for f in source.glob('*'):
+        if f.suffix not in ('.c', '.h') or f.name == 'trace.h':
+            continue
+        dst = gen / f.name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(f)
+
+    traces = sorted({
+        v for f in source.glob('*.[ch]')
+        for v in re.findall(r'\btrace_ath11k_[a-z0-9_]+', f.read_text(errors='ignore'))
+    })
+    (gen / 'trace.h').write_text(
+        '\n'.join(
+            f'#define {n}(...) ' + ('0' if n.endswith('_enabled') else '((void)0)')
+            for n in traces
+        ) + '\n'
+    )
+
+    spectral = out / 'spectral_common.h'
+    if spectral.exists() or spectral.is_symlink():
+        spectral.unlink()
+    spectral.symlink_to(source.parent / 'spectral_common.h')
+
+    for name in ('core.h', 'dp_rx.c'):
+        content = (source / name).read_text().replace(
+            'unsigned long jiffies;', 'unsigned long bp_jiffies;'
+        ).replace('bp_stats->jiffies', 'bp_stats->bp_jiffies')
+        (gen / name).unlink()
+        (gen / name).write_text(content)
+
+    pc = (source / 'pci.c').read_text()
+    for old, new in (
+        ('static int ath11k_pci_init(void)', 'int pong_ath11k_pci_init(void)'),
+        ('static void ath11k_pci_exit(void)', 'void pong_ath11k_pci_exit(void)'),
+        ('module_init(ath11k_pci_init);', 'module_init(pong_ath11k_pci_init);'),
+        ('module_exit(ath11k_pci_exit);', 'module_exit(pong_ath11k_pci_exit);'),
+    ):
+        if pc.count(old) != 1:
+            raise RuntimeError(f'ath11k pci.c entry differs: {old}')
+        pc = pc.replace(old, new)
+    (gen / 'pci.c').unlink()
+    (gen / 'pci.c').write_text(pc)
+
+    # Select board data file by QMI chip/board ID (yudi modem_a falls back to bdwlan.elf).
+    core = (gen / 'core.c').read_text()
+    needle = '\tbd->fw = ath11k_core_firmware_request(ab, name);'
+    replacement = r"""    char yudi_bdf[48];
+    if (!strcmp(name, ATH11K_DEFAULT_BOARD_FILE)) {
+        u32 id = ab->qmi.target.board_id;
+        const char *prefix = (ab->qmi.target.chip_id & 0x10) ? "bdwlang" : "bdwlan";
+        if (id == 0xff) snprintf(yudi_bdf, sizeof yudi_bdf, "%s.elf", prefix);
+        else if (id < 0xff) snprintf(yudi_bdf, sizeof yudi_bdf, "%s.e%02x", prefix, id);
+        else snprintf(yudi_bdf, sizeof yudi_bdf, "bdwlan%02x.e%02x", (id >> 8) & 255, id & 255);
+        name = yudi_bdf;
+        ath11k_info(ab, "yudi: QMI board firmware request %s\n", name);
+    }
+""" + needle
+    if core.count(needle) != 1:
+        raise RuntimeError('ath11k core.c BDF request anchor not found')
+    (gen / 'core.c').unlink()
+    (gen / 'core.c').write_text(core.replace(needle, replacement))
+
+    mac = (shared / 'src/nw_mac80211.c').read_text()
+    mac += r"""
+struct ieee80211_sta *ieee80211_find_sta_by_ifaddr(struct ieee80211_hw *hw, const u8 *addr, const u8 *local) {
+    if (hw != g_hw || !g_sta || !ether_addr_equal(g_sta->addr, addr)) return 0;
+    for (int i = 0; i < g_nvif; ++i)
+        if (!local || ether_addr_equal(g_vif[i]->addr, local)) return g_sta;
+    return 0;
+}
+void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
+    if (hw == g_hw) lx_queue_work(work);
+}
+"""
+    (out / 'nw_mac80211_yudi.c').write_text(mac)
+
+    sta = (shared / 'src/nw_sta.c').read_text()
+    begin = sta.index('static void make_nonce(u8 *out) {')
+    end = sta.index('static void derive_ptk(void)', begin)
+    sta = (
+        sta[:begin]
+        + 'extern void PongWifiRandom(void *, size_t);\n'
+        + 'static void make_nonce(u8 *out) { PongWifiRandom(out, 32); }\n'
+        + sta[end:]
+    )
+    (out / 'nw_sta_yudi.c').write_text(sta)
+
+    pinned = out / 'pinned'
+    pinned.mkdir(exist_ok=True)
+    # Match Ath12kWifi tools/pin-headers.sh: public Linux headers used as-is.
+    inputs = {
+        'linux/mhi.h': 'linux/mhi.h',
+        'linux/ieee80211.h': 'linux/ieee80211.h',
+        'linux/soc/qcom/qmi.h': 'linux/soc/qcom/qmi.h',
+        'linux/jhash.h': 'linux/jhash.h',
+        'linux/netdev_features.h': 'linux/netdev_features.h',
+        'linux/kconfig.h': 'linux/kconfig.h',
+        'linux/rbtree.h': 'linux/rbtree.h',
+        'linux/rbtree_types.h': 'linux/rbtree_types.h',
+        'linux/rbtree_augmented.h': 'linux/rbtree_augmented.h',
+        'linux/once_lite.h': 'linux/once_lite.h',
+        'linux/fips.h': 'linux/fips.h',
+        'linux/if_arp.h': 'linux/if_arp.h',
+        'uapi/linux/if_arp.h': 'uapi/linux/if_arp.h',
+        'kunit/visibility.h': 'kunit/visibility.h',
+        'kunit/static_stub.h': 'kunit/static_stub.h',
+        'crypto/arc4.h': 'crypto/arc4.h',
+        'crypto/aes.h': 'crypto/aes.h',
+        'linux/acpi_amd_wbrf.h': 'linux/acpi_amd_wbrf.h',
+        'linux/mpls.h': 'linux/mpls.h',
+        'uapi/linux/mpls.h': 'uapi/linux/mpls.h',
+        'linux/device/faux.h': 'linux/device/faux.h',
+        'linux/units.h': 'linux/units.h',
+        'net/cfg80211-wext.h': 'net/cfg80211-wext.h',
+        'net/cfg80211.h': 'net/cfg80211.h',
+        'net/regulatory.h': 'net/regulatory.h',
+        'net/codel.h': 'net/codel.h',
+        'net/codel_impl.h': 'net/codel_impl.h',
+        'net/ieee80211_radiotap.h': 'net/ieee80211_radiotap.h',
+        'net/fq.h': 'net/fq.h',
+        'net/fq_impl.h': 'net/fq_impl.h',
+        'net/dropreason.h': 'net/dropreason.h',
+        'net/dropreason-core.h': 'net/dropreason-core.h',
+        'linux/nl80211.h': 'uapi/linux/nl80211.h',
+        'linux/rfkill.h': 'uapi/linux/rfkill.h',
+        'uapi/linux/rfkill.h': 'uapi/linux/rfkill.h',
+        'net/mac80211.real.h': 'net/mac80211.h',
+    }
+    inputs.update({
+        str(f.relative_to(linux / 'include')): str(f.relative_to(linux / 'include'))
+        for f in (linux / 'include/linux').glob('ieee80211-*.h')
+    })
+    for target_rel, src_rel in inputs.items():
+        src = linux / 'include' / src_rel
+        if not src.is_file():
+            raise RuntimeError(f'Missing Linux header: {src}')
+        dest = pinned / target_rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(src)
+
+    netdevice = (linux / 'include/linux/netdevice.h').read_text()
+    blocks = []
+    for name in ('netdev_priv_flags', 'netdev_stat_type', 'netdev_cmd'):
+        match = re.search(r'enum ' + name + r'\s*\{.*?\};', netdevice, re.S)
+        if not match:
+            raise RuntimeError(f'missing upstream netdevice enum: {name}')
+        blocks.append(match.group())
+    enums = pinned / 'linux/netdevice_enums.h'
+    enums.parent.mkdir(parents=True, exist_ok=True)
+    if enums.exists() or enums.is_symlink():
+        enums.unlink()
+    enums.write_text(
+        '/* SPDX-License-Identifier: GPL-2.0 */\n'
+        '#ifndef NW_NETDEVICE_ENUMS_H\n#define NW_NETDEVICE_ENUMS_H\n'
+        + '\n'.join(blocks)
+        + '\n#endif\n'
+    )
+
+    mhi = out / 'mhi'
+    mhi.mkdir(exist_ok=True)
+    for name in ('init.c', 'main.c', 'pm.c', 'boot.c', 'internal.h'):
+        dest = mhi / name
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(linux / 'drivers/bus/mhi/host' / name)
+    (mhi / 'trace.h').write_text((shared / 'shim/mhi/trace.h').read_text())
+
+    common = out / 'common.h'
+    if common.exists() or common.is_symlink():
+        common.unlink()
+    common.symlink_to(linux / 'drivers/bus/mhi/common.h')
+
+    clang = subprocess.check_output(['xcrun', '-f', 'clang'], text=True).strip()
+    resource = subprocess.check_output([clang, '-print-resource-dir'], text=True).strip() + '/include'
+    overlay = ROOT / 'drivers/YudiAth11k/compat'
+    flags = [
+        '-target', a.target, '-mkernel', '-O2', '-g0', '-ffreestanding',
+        '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector',
+        '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-std=gnu11',
+        '-Wno-incompatible-pointer-types', '-Wno-error', '-Wno-unused-value',
+        '-nostdinc', '-isystem', str(shared / 'shim/libc'), '-isystem', resource,
+        '-I', str(overlay), '-include', 'PongCompat.h',
+        '-I', str(shared / 'shim/include'),
+        '-I', str(shared / 'include'),
+        '-I', str(pinned),
+        '-I', str(shared / 'src'),
+        '-I', str(gen),
+        '-I', str(out),
+        '-I', str(source.parent),
+        '-DCONFIG_ATH11K_PCI=1',
+        '-DLX_BOOT_SETTLE_MS=0',
+    ]
+
+    ath = 'core hal hal_tx hal_rx wmi mac reg htc qmi dp dp_tx dp_rx ce peer dbring hw pcic fw p2p mhi pci'.split()
+    jobs = [(gen / f'{n}.c', out / f'ath11k_{n}.o', []) for n in ath]
+    jobs += [(mhi / f'{n}.c', out / f'mhi_{n}.o', ['-I', str(mhi)]) for n in ('init', 'main', 'pm', 'boot')]
+    common_sources = [
+        'src/nw_crypto.c', 'src/nw_mac80211.c', 'src/nw_net.c', 'src/nw_netdev.c',
+        'src/nw_events.c', 'src/nw_pci.c',
+        'src/nw_qrtr.c', 'src/nw_qrtr_mhi.c', 'src/nw_sta.c',
+        'shim/src/lx_rt.c', 'shim/src/mhi_hook.c',
+    ]
+    jobs += [
+        (
+            (out / 'nw_sta_yudi.c') if n == 'src/nw_sta.c'
+            else (out / 'nw_mac80211_yudi.c') if n == 'src/nw_mac80211.c'
+            else shared / n,
+            out / f'shared_{Path(n).stem}.o',
+            [],
+        )
+        for n in common_sources
+    ]
+    jobs += [(linux / f'drivers/soc/qcom/{n}.c', out / f'{n}.o', []) for n in ('qmi_interface', 'qmi_encdec')]
+    jobs += [(linux / 'lib/rbtree.c', out / 'rbtree.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/PongAth11k.c', out / 'PongAth11k.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/YudiWifiAbi.c', out / 'YudiWifiAbi.o', [])]
+
+    def compile_one(job):
+        src, obj, extra = job
+        cmd = [clang, *flags, *extra, '-c', str(src), '-o', str(obj)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        (out / f'{obj.stem}.log').write_text(r.stdout + r.stderr)
+        return obj.name if r.returncode else None
+
+    with ThreadPoolExecutor(a.jobs) as pool:
+        failed = [r for r in pool.map(compile_one, jobs) if r]
+    if failed:
+        raise SystemExit('ath11k compile failures: ' + ', '.join(failed))
+
+    linked = out / 'ath11k-combined.o'
+    ld_arch = 'arm64e' if a.target.startswith('arm64e') else 'arm64'
+    subprocess.run(['xcrun', 'ld', '-r', '-arch', ld_arch, *[str(o) for _, o, _ in jobs], '-o', str(linked)], check=True)
+
+    nm = find_llvm_tool('llvm-nm')
+    objcopy = find_llvm_tool('llvm-objcopy')
+    undefined = subprocess.check_output([nm, '-u', '-j', str(linked)], text=True).splitlines()
+    allowed = {
+        '_PongWifiRandom', '_bzero', '_memcmp', '_memcpy', '_memmove', '_memset',
+        '_snprintf', '_strchr', '_strcmp', '_strlen', '_strncmp', '_strncpy', '_strtoul', '_vsnprintf',
+    }
+    extra_undef = set(undefined) - allowed
+    if extra_undef:
+        raise RuntimeError(f'Unimplemented ath11k imports: {sorted(extra_undef)}')
+
+    exports = {'_PongWifiRandom', '_nw_wifi_where'}
+    defined = subprocess.check_output([nm, '--defined-only', '--extern-only', '-j', str(linked)], text=True).splitlines()
+    renames = {n: '_pong11_' + n[1:] for n in defined if not n.startswith('_nw_wifi_') and n not in exports}
+    mapping = out / 'symbol-map.txt'
+    mapping.write_text(''.join(f'{k} {v}\n' for k, v in renames.items()))
+
+    namespaced = out / 'YudiAth11k-linked.o'
+    subprocess.run([objcopy, f'--redefine-syms={mapping}', str(linked), str(namespaced)], check=True)
+
+    archive = out / 'libYudiAth11k.a'
+    archive.unlink(missing_ok=True)
+    subprocess.run(['xcrun', 'libtool', '-static', '-o', str(archive), str(namespaced)], check=True)
+    (out / 'build-report.json').write_text(json.dumps({
+        'board': 'Xiaomi Pad 6 Max 14 (yudi, SM8475, QCA6490)',
+        'target': a.target,
+        'archive': str(archive),
+        'firmware_source': 'live UFS modem_a FAT (zero embedded blobs)',
+    }, indent=2) + '\n')
+    print(f'OBJ {namespaced}')
+    print(f'ARCHIVE {archive}')
+
+
+if __name__ == '__main__':
+    main()

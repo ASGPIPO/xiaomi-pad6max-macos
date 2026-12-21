@@ -1,8 +1,8 @@
-# xiaomi-pad6max-macos (`v0.0.3`)
+# xiaomi-pad6max-macos (`v0.0.4`)
 
 **Xiaomi Pad 6 Max 14 (`yudi` / Qualcomm SM8475 / Snapdragon 8+ Gen 1) — Bare-Metal macOS 27.3 (`26C5035r`, XNU `12377.121.6`) Porting Lab**
 
-> **Release `v0.0.3` Baseline**: `Stage-4.12m (10 GiB high span -> 9.43 GiB / 10.13 GB usable RAM) + P0-1 Metal/OpenGL fix + P0-2 Dual KTZ8866 Native Backlight + vsync=120 + ethernet=1` (0 B memory compression at idle, true 120 Hz zero-copy DPU 8.0 direct scanout, Adreno 730v3 Metal Turnip @ 862 MHz, Safari/Photos/Screen Sharing/Dynamic Wallpaper working, smooth flicker-free 11-bit hardware brightness slider over QUP0 SE1/SE5, 8-core 4+3+1 EPSS CPUFreq, NT36532 touchscreen, Nanosic 803 magnetic keyboard & trackpad, dual-port polling USB-C CDC console + SSH + USB-C VNC bridge).
+> **Release `v0.0.4` Baseline**: `Stage-4.21b` — **5 GHz Wi-Fi (`QCA6490` / `WCN6855` `ath11k`) auto-connect on boot with race-free `en0` MAC sync**, **modular `scripts/yudi_patches/` architecture** (-63% build script bloat + automated `BOOT_LINE_LENGTH <= 1023` / `ir3-debug=noaliastex` / `MSR 0xd51be228` boot-image safety guards + unit tests), **magnetic keyboard cover lid sleep/wake (`keyboard-hall=1`)**, **30 s keyboard backlight idle auto-sleep**, **responsive 1-finger left / 2-finger right trackpad tap-to-click**, **brightness slider minimum dim floor (`24/2047`)**, **dual-DSI panel ESD monitor (`YudiPanelEsd`)**, plus all `v0.0.3` 9.43 GiB RAM / 120 Hz zero-copy DPU / Adreno 730 Metal GPU / SSH / VNC Screen Sharing milestones.
 
 ---
 

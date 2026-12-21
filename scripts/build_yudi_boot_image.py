@@ -78,6 +78,11 @@ def main() -> int:
         "--kernel-args",
         default="-v debug=0x14e keepsyms=1 serial=3 cpus=1 -no_slto_panic kt_fixed_zones=120 use_contiguous_hint=0",
     )
+    ap.add_argument(
+        "--allow-unsafe-args",
+        action="store_true",
+        help="Bypass stability guards for required Metal/VM boot-args (bisection only)",
+    )
     args = ap.parse_args()
 
     for p in (
@@ -99,6 +104,33 @@ def main() -> int:
         if bad in args.kernel_args:
             raise SystemExit(f"ABORT: forbidden security bypass boot-arg: {bad}")
 
+    # DarwinBoot BOOT_LINE_LENGTH is 1024 bytes (including NUL terminator -> max 1023 bytes).
+    # Exceeding 1023 bytes silently hangs at 'DARWINBOOT: inputs validated; exiting boot services'.
+    kargs_len = len(args.kernel_args.encode("utf-8"))
+    if kargs_len > 1023:
+        raise SystemExit(f"ABORT: --kernel-args is {kargs_len} bytes (> 1023 BOOT_LINE_LENGTH limit)")
+    if kargs_len > 1000:
+        print(f"WARNING: --kernel-args is {kargs_len} bytes (close to 1023-byte DarwinBoot limit)", file=sys.stderr)
+
+    # Stability guards for yudi SM8475 / Adreno 730 desktop boot
+    if not args.allow_unsafe_args:
+        karg_tokens = set(args.kernel_args.split())
+        if "use_contiguous_hint=0" not in karg_tokens:
+            raise SystemExit("ABORT: missing use_contiguous_hint=0 (required to avoid arm_vm_init.c:1376 panic)")
+        if "gpu-metal=1" in karg_tokens:
+            for req in ("ir3-debug=noaliastex", "ci-mps=0"):
+                if req not in karg_tokens:
+                    raise SystemExit(f"ABORT: missing {req} with gpu-metal=1 (prevents Adreno 730 mosaic/compute artifacts)")
+
+    # Verify the SM8475 MSR 0xd51be228 -> NOP patch has been applied to kernel.macho
+    kernel_bytes = args.kernel_macho.read_bytes()
+    unpatched_msr = kernel_bytes.count(b"\x28\xe2\x1b\xd5")
+    if unpatched_msr:
+        raise SystemExit(
+            f"ABORT: {args.kernel_macho} still contains {unpatched_msr} unpatched MSR 0xd51be228 instructions "
+            "(patch 28 e2 1b d5 -> 1f 20 03 d5 before packing)"
+        )
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     payload_img = args.out_dir / "payload.img"
     boot_img = args.out_dir / "boot-yudi-macos-26C5035r.img"
@@ -110,7 +142,7 @@ def main() -> int:
         payloads = stage / "EFI" / "UniXNU" / "Payloads"
         payloads.mkdir(parents=True)
 
-        (payloads / "kernel.macho").write_bytes(args.kernel_macho.read_bytes())
+        (payloads / "kernel.macho").write_bytes(kernel_bytes)
         (payloads / "kernel.macho.adt").write_bytes(args.adt.read_bytes())
         (payloads / "kernel.macho.vroot").write_bytes(args.root_policies.read_bytes())
         (payloads / "kernel.macho.trustcache").write_bytes(args.trustcache.read_bytes())

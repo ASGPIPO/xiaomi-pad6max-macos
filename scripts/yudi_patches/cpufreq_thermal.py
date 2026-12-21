@@ -1,0 +1,117 @@
+"""SoC-level (SM8475) EPSS CpuFreq & TSENS v2 thermal patches."""
+
+CF_REPLS = [
+    ('constexpr unsigned kDomainCpus[3] = {3, 4, 1};',
+     'constexpr unsigned kDomainCpus[3] = {4, 3, 1};'),
+    ('constexpr unsigned kRscSharedTcs = 2u; // Shared with AudioProbe/VideoProbe via AppsSmmuLock',
+     'constexpr unsigned kRscSharedTcs = 4u; // SM8475 ACTIVE TCS 4 (TCS 2 is WAKE on CapeP)'),
+    ('constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;',
+     'constexpr uint64_t kCmdDbBase = 0x80860000ULL, kCmdDbSize = 0x20000ULL;'),
+    ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};',
+     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7};'),
+    ('constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};',
+     'constexpr int kCpuDomain[] = {0, 0, 0, 0, 1, 1, 1, 2};'),
+    ('bool gMemBcmEnabled = true;',
+     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;'),
+    ('    gMemBcmEnabled = (memBcmEn != 0);',
+     '    gMemBcmEnabled = (memBcmEn != 0);\n    gMemBcmPin = (memBcmEn >= 2u);'),
+    ('            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;',
+     '            if (gMemBcmPin || framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;'),
+    ('unsigned gGoldShedMode = 1u;',
+     'unsigned gGoldShedMode = 0u;'),
+    ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
+     '        for (unsigned c = 4; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;'),
+    ('            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {',
+     '            if (!w.va || !((rd32(w.va, kRegEnable) & 1) || (rd32(w.va, kRegDomainState) & 0xff))) {'),
+    ('                ready[d] = true;\n            }',
+     '                ready[d] = true;\n'
+     '                IOLog("[YUDI-CPUFREQ] d%u ready en=%u pre=%uMHz min=%uMHz max=%uMHz boost=%uMHz\\n",\n'
+     '                      d, rd32(w.va, kRegEnable) & 1, w.preKHz / 1000, l.khz[0] / 1000, l.khz[l.count - 1] / 1000,\n'
+     '                      l.hasBoost ? l.boostKHz / 1000 : 0);\n            }'),
+    ('        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();',
+     '        if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
+    ('    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};',
+     '    const char *const cpus[] = {"0-3", "4-6", "7"}, *const cores[] = {"A510/E", "A710/M", "X2/P"};'),
+    ('        if (w.va && wanted && w.voted < 0 && (rd32(w.va, kRegEnable) & 1)) voteDomain(d);',
+     '        if (w.va && wanted && w.voted < 0 && ((rd32(w.va, kRegEnable) & 1) || (rd32(w.va, kRegDomainState) & 0xff))) voteDomain(d);'),
+    ('    if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();',
+     '    if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
+    ('            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);',
+     '            snapshotDomain(d, gDomain[d].va && ((rd32(gDomain[d].va, kRegEnable) & 1) || (rd32(gDomain[d].va, kRegDomainState) & 0xff)), false, 0);'),
+    ('    // Drop the levels under the floor, keeping at least the highest.\n'
+     '    unsigned first = 0;\n'
+     '    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;',
+     '    // Drop the levels under the floor (E-floor for d0, P-floor for d1/d2), keeping at least the highest.\n'
+     '    const uint32_t domFloor = (d == 0) ? gEFloorKHz : gFloorKHz;\n'
+     '    unsigned first = 0;\n'
+     '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
+    ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
+     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
+    ('    if (cachedSnap) {\n'
+     '        if (!cachedValid) {\n'
+     '            gBoostThermalLatched[d] = true;\n'
+     '            return false;\n'
+     '        }\n'
+     '        snap = *cachedSnap;\n'
+     '    }',
+     '    if (gBoostEnabled > 1u && (!cachedSnap || !cachedValid)) {\n'
+     '        // cpufreq-boost=2: LMh hardware-feedback-guarded turbo fallback when thermal probe is inactive.\n'
+     '        if (stateKHz && votedKHz && (uint64_t)stateKHz * 100ull < (uint64_t)votedKHz * 88ull) return false;\n'
+     '        return true;\n'
+     '    }\n'
+     '    if (cachedSnap) {\n'
+     '        if (!cachedValid) {\n'
+     '            gBoostThermalLatched[d] = true;\n'
+     '            return false;\n'
+     '        }\n'
+     '        snap = *cachedSnap;\n'
+     '    }'),
+    ('bool gBoostEnabled;',
+     'unsigned gBoostEnabled;'),
+    ('    gBoostEnabled = (boostEn != 0);',
+     '    // SM8475 yudi: ignore PE_builtin_boot_args cpufreq-boost=1 (SM8475 3.19 GHz is already non-turbo); only enable turbo if cpufreq-boost=2.\n'
+     '    gBoostEnabled = (boostEn >= 2u) ? boostEn : 0u;'),
+]
+
+TH_HREPLS = [
+    ('static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] = {0x0c271000, 0x0c272000, 0x0c273000};\n'
+     'static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] = {0x0c222000, 0x0c223000, 0x0c224000};',
+     'static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] = {0x0c263000, 0x0c265000, 0};\n'
+     'static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] = {0x0c222000, 0x0c223000, 0};'),
+    ('static const char *const thermal_group_name[THERMAL_GROUPS] = {"cpu0-2", "cpu3-6", "cpu7", "cpuss", "gpu", "modem", "other", "unnamed"};',
+     'static const char *const thermal_group_name[THERMAL_GROUPS] = {"cpu0-3", "cpu4-6", "cpu7", "cpuss", "gpu", "modem", "other", "unnamed"};'),
+    ('    /* aoss0, cpuss0..3, cpu3 top/bottom, cpu4, cpu5, cpu6, cpu7 top/middle/bottom */\n'
+     '    {TG(OTHER), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1),\n'
+     '     TG(CPU_D1), TG(CPU_D1), TG(CPU_D2), TG(CPU_D2), TG(CPU_D2)},\n'
+     '    /* aoss1, cpu0..2, four without a zone, video, mem, modem0..3, camera0..1 */\n'
+     '    {TG(OTHER), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(OTHER), TG(OTHER), TG(MODEM),\n'
+     '     TG(MODEM), TG(MODEM), TG(MODEM), TG(OTHER), TG(OTHER)},\n'
+     '    /* aoss2, gpuss-0..7, seven without a zone */\n'
+     '    {TG(OTHER), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(GPU), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED),\n'
+     '     TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED)},',
+     '    /* SM8475 tsens0 (0x0c263000): aoss0, cpuss0..3, cpu4..6 (6 sensors), cpu7 (3 sensors), gpuss-0..1 */\n'
+     '    {TG(OTHER), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1),\n'
+     '     TG(CPU_D2), TG(CPU_D2), TG(CPU_D2), TG(GPU), TG(GPU)},\n'
+     '    /* SM8475 tsens1 (0x0c265000): aoss1, cpu0..3, other(5..8), ddr(9), other(10..15) */\n'
+     '    {TG(OTHER), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(CPU_D0), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER),\n'
+     '     TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER), TG(OTHER)},\n'
+     '    /* SM8475 has 2 TSENS controllers; slot 2 unused */\n'
+     '    {TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED),\n'
+     '     TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED), TG(UNNAMED)},'),
+]
+
+TH_REPLS = [
+    ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};',
+     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7}, kDomainCpus[3] = {4, 3, 1};'),
+    ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        uint32_t upper = 0, critical = 0;',
+     '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!gTm[c].va) { native_thermal_over[c] = 0; for (unsigned s = 0; s < THERMAL_SENSORS; ++s) mc[c][s] = THERMAL_NONE; continue; }\n'
+     '        uint32_t upper = 0, critical = 0;'),
+    ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}',
+     '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
+     '        if (!thermal_tm_base[c] || !thermal_srot_base[c]) { gCtrl[c] = 0; for (unsigned s = 0; s < THERMAL_SENSORS; ++s) native_thermal_mc[c][s] = THERMAL_NONE; continue; }\n'
+     '        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}'),
+]
+

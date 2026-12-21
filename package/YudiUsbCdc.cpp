@@ -67,6 +67,28 @@ extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 size_t yudi_backlight_info(char *, size_t) __attribute__((weak_import));
 int yudi_backlight_set(uint32_t, int) __attribute__((weak_import));
+void yudi_panel_esd_start(void) __attribute__((weak_import));
+int yudi_panel_esd_probe(void) __attribute__((weak_import));
+int yudi_panel_esd_recover(void) __attribute__((weak_import));
+size_t yudi_panel_esd_info(char *, size_t) __attribute__((weak_import));
+extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern char native_adsp_text[96] __attribute__((weak_import));
+int yudi_adsp_step(uint32_t, char *, size_t) __attribute__((weak_import));
+int yudi_adsp_phase(uint32_t, char *, size_t) __attribute__((weak_import));
+int yudi_adsp_launch(uint32_t) __attribute__((weak_import));
+int yudi_modem_probe(char *, size_t) __attribute__((weak_import));
+int yudi_hw_probe(uint32_t, char *, size_t) __attribute__((weak_import));
+int yudi_battery_launch(unsigned) __attribute__((weak_import));
+int yudi_battery_status_text(char *, size_t) __attribute__((weak_import));
+int yudi_audio_launch(unsigned, unsigned, unsigned) __attribute__((weak_import));
+int yudi_audio_status_text(char *, size_t) __attribute__((weak_import));
+int yudi_audio_step(uint32_t, char *, size_t) __attribute__((weak_import));
+int yudi_wifi_launch(unsigned) __attribute__((weak_import));
+int yudi_wifi_status_text(char *, size_t) __attribute__((weak_import));
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -592,7 +614,7 @@ static int parseIntList(const char *s, int32_t *out, int maxN) {
 static void handleConsoleCmd(const char *cmd) {
     char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | backlight [kick|<0..2047>] | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | backlight [kick|<0..2047>] | adsp | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
     } else if (!strcmp(cmd, "stats")) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
@@ -735,6 +757,52 @@ static void handleConsoleCmd(const char *cmd) {
                      native_legacy_direct[7], native_legacy_direct[3], native_legacy_direct[9]);
             conPrint(buf);
         }
+    } else if (!strcmp(cmd, "buttons")) {
+        if (&native_buttons_stats) {
+            snprintf(buf, sizeof(buf),
+                     "buttons st=%d irq=%d rep=%d mask=0x%x pon=%d gpio=%d oth=%d pdc=0x%x err=%d spur=%d\r\n",
+                     native_buttons_stats[0], native_buttons_stats[1], native_buttons_stats[2],
+                     native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5],
+                     native_buttons_stats[6], native_buttons_stats[7], native_buttons_stats[8],
+                     native_buttons_stats[9]);
+            conPrint(buf);
+        } else {
+            conPrint("buttons: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "panel")) {
+        if (yudi_panel_esd_info) {
+            char pbuf[256] = {};
+            (void)yudi_panel_esd_info(pbuf, sizeof(pbuf));
+            conPrint(pbuf);
+        } else {
+            conPrint("panel: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "panel probe")) {
+        if (yudi_panel_esd_probe) {
+            const int rc = yudi_panel_esd_probe();
+            snprintf(buf, sizeof(buf), "panel_probe rc=%d\r\n", rc);
+            conPrint(buf);
+            if (yudi_panel_esd_info) {
+                char pbuf[256] = {};
+                (void)yudi_panel_esd_info(pbuf, sizeof(pbuf));
+                conPrint(pbuf);
+            }
+        } else {
+            conPrint("panel: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "panel recover")) {
+        if (yudi_panel_esd_recover) {
+            const int rc = yudi_panel_esd_recover();
+            snprintf(buf, sizeof(buf), "panel_recover rc=%d\r\n", rc);
+            conPrint(buf);
+            if (yudi_panel_esd_info) {
+                char pbuf[256] = {};
+                (void)yudi_panel_esd_info(pbuf, sizeof(pbuf));
+                conPrint(pbuf);
+            }
+        } else {
+            conPrint("panel: unavailable\r\n");
+        }
     } else if (!strcmp(cmd, "backlight")) {
         static char blbuf[1024];
         if (yudi_backlight_info) {
@@ -766,6 +834,222 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint(buf);
         } else {
             conPrint("usage: backlight [kick|<0..2047>]\r\n");
+        }
+    } else if (!strncmp(cmd, "adsp step ", 10)) {
+        int32_t st = 0;
+        if (yudi_adsp_step && parseIntList(cmd + 10, &st, 1) == 1 && st >= 1 && st <= 6) {
+            char obuf[256] = {};
+            const int rc = yudi_adsp_step(static_cast<uint32_t>(st), obuf, sizeof(obuf));
+            snprintf(buf, sizeof(buf), "adsp_step rc=%d %s\r\n", rc, obuf);
+            conPrint(buf);
+        } else {
+            conPrint("usage: adsp step <1..6>\r\n");
+        }
+    } else if (!strncmp(cmd, "adsp phase ", 11)) {
+        int32_t ph = 0;
+        if (yudi_adsp_phase && parseIntList(cmd + 11, &ph, 1) == 1 && ph >= 1 && ph <= 14) {
+            char obuf[256] = {};
+            const int rc = yudi_adsp_phase(static_cast<uint32_t>(ph), obuf, sizeof(obuf));
+            snprintf(buf, sizeof(buf), "adsp_phase rc=%d %s\r\n", rc, obuf);
+            conPrint(buf);
+        } else {
+            conPrint("usage: adsp phase <1..14>\r\n");
+        }
+    } else if (!strcmp(cmd, "modem check")) {
+        if (yudi_modem_probe) {
+            static char mbuf[512];
+            mbuf[0] = 0;
+            const int rc = yudi_modem_probe(mbuf, sizeof(mbuf));
+            snprintf(buf, sizeof(buf), "modem_check rc=%d ", rc);
+            conPrint(buf);
+            conPrint(mbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("modem check: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "audio probe")) {
+        if (yudi_hw_probe) {
+            static char hbuf[512];
+            hbuf[0] = 0;
+            const int rc = yudi_hw_probe(1u, hbuf, sizeof(hbuf));
+            snprintf(buf, sizeof(buf), "audio_probe rc=%d ", rc);
+            conPrint(buf);
+            conPrint(hbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("audio probe: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "wifi status")) {
+        if (yudi_hw_probe) {
+            static char hbuf[512];
+            hbuf[0] = 0;
+            const int rc = yudi_hw_probe(2u, hbuf, sizeof(hbuf));
+            snprintf(buf, sizeof(buf), "wifi_status rc=%d ", rc);
+            conPrint(buf);
+            conPrint(hbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("wifi status: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "wifi link")) {
+        if (yudi_hw_probe) {
+            static char hbuf[512];
+            hbuf[0] = 0;
+            const int rc = yudi_hw_probe(3u, hbuf, sizeof(hbuf));
+            snprintf(buf, sizeof(buf), "wifi_link rc=%d ", rc);
+            conPrint(buf);
+            conPrint(hbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("wifi link: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "wifi step ", 10)) {
+        int32_t st = 0;
+        if (yudi_hw_probe && parseIntList(cmd + 10, &st, 1) == 1 && st >= 1 && st <= 4) {
+            static char hbuf[512];
+            hbuf[0] = 0;
+            const int rc = yudi_hw_probe(10u + static_cast<uint32_t>(st), hbuf, sizeof(hbuf));
+            snprintf(buf, sizeof(buf), "wifi_step%d rc=%d ", st, rc);
+            conPrint(buf);
+            conPrint(hbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("usage: wifi step <1..4>\r\n");
+        }
+    } else if (!strncmp(cmd, "wifi rail ", 10)) {
+        int32_t ri = -1;
+        if (yudi_hw_probe && parseIntList(cmd + 10, &ri, 1) == 1 && ri >= 0 && ri <= 12) {
+            static char hbuf[512];
+            hbuf[0] = 0;
+            const int rc = yudi_hw_probe(20u + static_cast<uint32_t>(ri), hbuf, sizeof(hbuf));
+            snprintf(buf, sizeof(buf), "wifi_rail%d rc=%d ", ri, rc);
+            conPrint(buf);
+            conPrint(hbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("usage: wifi rail <0..12>\r\n");
+        }
+    } else if (!strncmp(cmd, "wifi start", 10)) {
+        int32_t smmuOk = 0;
+        if (cmd[10] == ' ') (void)parseIntList(cmd + 11, &smmuOk, 1);
+        if (yudi_wifi_launch) {
+            const int rc = yudi_wifi_launch(smmuOk ? 1u : 0u);
+            snprintf(buf, sizeof(buf), "wifi_launch smmu=%d rc=%d\r\n", smmuOk ? 1 : 0, rc);
+            conPrint(buf);
+        } else {
+            conPrint("wifi start: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "wifi info")) {
+        if (yudi_wifi_status_text) {
+            static char wbuf[384];
+            wbuf[0] = 0;
+            const int rc = yudi_wifi_status_text(wbuf, sizeof(wbuf));
+            snprintf(buf, sizeof(buf), "wifi_info rc=%d ", rc);
+            conPrint(buf);
+            conPrint(wbuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("wifi info: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "audio start", 11)) {
+        int32_t args[3] = {1, 0, 2};
+        const int n = (cmd[11] == ' ') ? parseIntList(cmd + 12, args, 3) : 0;
+        if (yudi_audio_launch && args[0] >= 1 && args[0] <= 15) {
+            const unsigned smmuOk = (n >= 2 && args[1] != 0) ? 1u : 0u;
+            const unsigned sdLine = (n >= 3 && (args[2] == 1 || args[2] == 2)) ? static_cast<unsigned>(args[2]) : 2u;
+            const int rc = yudi_audio_launch(static_cast<unsigned>(args[0]), smmuOk, sdLine);
+            snprintf(buf, sizeof(buf), "audio_launch mode=%d smmu=%u sd=%u rc=%d\r\n", args[0], smmuOk, sdLine, rc);
+            conPrint(buf);
+        } else {
+            conPrint("usage: audio start <mode 1..15> [smmu 0|1] [sd 1|2]\r\n");
+        }
+    } else if (!strcmp(cmd, "audio status")) {
+        if (yudi_audio_status_text) {
+            static char abuf[384];
+            abuf[0] = 0;
+            const int rc = yudi_audio_status_text(abuf, sizeof(abuf));
+            snprintf(buf, sizeof(buf), "audio_status rc=%d ", rc);
+            conPrint(buf);
+            conPrint(abuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("audio status: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "audio step ", 11)) {
+        int32_t st = 0;
+        if (yudi_audio_step && parseIntList(cmd + 11, &st, 1) == 1 && st >= 1 && st <= 11) {
+            static char abuf[256];
+            abuf[0] = 0;
+            const int rc = yudi_audio_step(static_cast<uint32_t>(st), abuf, sizeof(abuf));
+            snprintf(buf, sizeof(buf), "audio_step%d rc=%d %s\r\n", st, rc, abuf);
+            conPrint(buf);
+        } else {
+            conPrint("usage: audio step <1..6|11>\r\n");
+        }
+    } else if (!strncmp(cmd, "batt start", 10)) {
+        int32_t prof = 0;
+        if (cmd[10] == ' ') (void)parseIntList(cmd + 11, &prof, 1);
+        if (yudi_battery_launch) {
+            const int rc = yudi_battery_launch(prof ? 1u : 0u);
+            snprintf(buf, sizeof(buf), "batt_launch prof=%d rc=%d\r\n", prof ? 1 : 0, rc);
+            conPrint(buf);
+        } else {
+            conPrint("batt start: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "adsp start ", 11)) {
+        int32_t md = 0;
+        if (yudi_adsp_launch && parseIntList(cmd + 11, &md, 1) == 1 && (md == 1 || md == 2)) {
+            const int rc = yudi_adsp_launch(static_cast<uint32_t>(md));
+            snprintf(buf, sizeof(buf), "adsp_launch mode=%d rc=%d\r\n", md, rc);
+            conPrint(buf);
+        } else {
+            conPrint("usage: adsp start <1|2>\r\n");
+        }
+    } else if (!strcmp(cmd, "adsp")) {
+        if (&native_adsp_stats) {
+            snprintf(buf, sizeof(buf),
+                     "adsp st=%d err=%d ipcc=%d slave=0x%x items=0x%x qmp=0x%x rsc=0x%x fw_kb=%d ready_ms=%d glink=(rx=%d tx=%d ch=0x%x unk=%d) scm=(%d,%d) votes=0x%x text=\"%s\"\r\n",
+                     native_adsp_stats[0], native_adsp_stats[1], native_adsp_stats[2],
+                     native_adsp_stats[3], native_adsp_stats[4], native_adsp_stats[5],
+                     native_adsp_stats[6], native_adsp_stats[7], native_adsp_stats[8],
+                     native_adsp_stats[9], native_adsp_stats[10], native_adsp_stats[11],
+                     native_adsp_stats[12], native_adsp_stats[13], native_adsp_stats[14],
+                     native_adsp_stats[15], (&native_adsp_text ? native_adsp_text : ""));
+            conPrint(buf);
+        } else {
+            conPrint("adsp: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "batt")) {
+        if (&native_battery_stats) {
+            snprintf(buf, sizeof(buf),
+                     "batt st=%d pct=%d%% mv=%d ma=%d temp=%d flags=0x%x ref=%d ans=%d to_err=0x%x notif=%d usb=%d full=%d design=%d cyc=%d drop=0x%x send_ref=%d\r\n",
+                     native_battery_stats[0], native_battery_stats[1], native_battery_stats[2],
+                     native_battery_stats[3], native_battery_stats[4], native_battery_stats[5],
+                     native_battery_stats[6], native_battery_stats[7], native_battery_stats[8],
+                     native_battery_stats[9], native_battery_stats[10], native_battery_stats[11],
+                     native_battery_stats[12], native_battery_stats[13], native_battery_stats[14],
+                     native_battery_stats[15]);
+            conPrint(buf);
+            if (&native_battery_raw) {
+                snprintf(buf, sizeof(buf),
+                         "batt_raw cap=%d g1=%d/%d g2=%d/%d temp=%d curr_ua=%d valid=0x%x skip=%d\r\n",
+                         native_battery_raw[0], native_battery_raw[1], native_battery_raw[2],
+                         native_battery_raw[3], native_battery_raw[4], native_battery_raw[5],
+                         native_battery_raw[6], native_battery_raw[7], native_battery_raw[8]);
+                conPrint(buf);
+            }
+            if (&native_charger_stats) {
+                snprintf(buf, sizeof(buf),
+                         "chg online=%d usb_t=%d adp=%d/%d ilim=%d/%d usb=%dmV/%dmA bst=%d ct=%d th=%d ichg=%d w=%d auth=0x%x\r\n",
+                         native_charger_stats[0], native_charger_stats[1], native_charger_stats[2],
+                         native_charger_stats[3], native_charger_stats[4], native_charger_stats[5],
+                         native_charger_stats[6], native_charger_stats[7], native_charger_stats[8],
+                         native_charger_stats[9], native_charger_stats[10], native_charger_stats[11],
+                         native_charger_stats[12], native_charger_stats[13]);
+                conPrint(buf);
+            }
+        } else {
+            conPrint("batt: unavailable\r\n");
         }
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;
@@ -1333,6 +1617,7 @@ extern "C" void yudi_usb_cdc_run(void) {
         IOLog("[YUDI-CDC] init failed; continuing boot\n");
         return;
     }
+    if (yudi_panel_esd_start) yudi_panel_esd_start();
     while (!gFailed) {
         unsigned burst = 0;
         while (!gFailed && burst < 32u) {
