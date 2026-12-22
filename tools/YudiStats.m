@@ -5,6 +5,18 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <arpa/inet.h>
+#import <dlfcn.h>
+
+@interface MPDisplay : NSObject
+@property (readonly) uint32_t displayID;
+@property (readonly) int orientation;
+@property (readonly) BOOL canChangeOrientation;
+- (void)setOrientation:(int)angle;
+@end
+
+@interface MPDisplayMgr : NSObject
+- (NSArray<MPDisplay *> *)displays;
+@end
 
 @interface YudiBarView : NSView
 @property (assign) int cpuPct;
@@ -104,16 +116,53 @@ static NSString *fmt_net(double bps) {
     return [NSString stringWithFormat:@"%.0f KB/s", bps / 1024.0];
 }
 
+- (void)setDisplayAngle:(int)angle {
+    static void *mpHandle = NULL;
+    if (!mpHandle) mpHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY);
+    Class cls = NSClassFromString(@"MPDisplayMgr");
+    if (!cls) return;
+    MPDisplayMgr *mgr = [[cls alloc] init];
+    for (MPDisplay *d in [mgr displays]) {
+        if (d.canChangeOrientation) {
+            [d setOrientation:angle];
+            break;
+        }
+    }
+}
+
+- (void)togglePortraitPadMode:(id)sender {
+    static void *mpHandle = NULL;
+    if (!mpHandle) mpHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY);
+    Class cls = NSClassFromString(@"MPDisplayMgr");
+    if (!cls) return;
+    MPDisplayMgr *mgr = [[cls alloc] init];
+    for (MPDisplay *d in [mgr displays]) {
+        if (d.canChangeOrientation) {
+            int next = (d.orientation == 0 || d.orientation == 180) ? 90 : 0;
+            [d setOrientation:next];
+            break;
+        }
+    }
+}
+
+- (void)rotateTo0:(id)sender   { [self setDisplayAngle:0]; }
+- (void)rotateTo90:(id)sender  { [self setDisplayAngle:90]; }
+- (void)rotateTo180:(id)sender { [self setDisplayAngle:180]; }
+- (void)rotateTo270:(id)sender { [self setDisplayAngle:270]; }
+
 - (void)toggleVirtualKeyboard:(id)sender {
     NSTask *t = [[NSTask alloc] init];
     t.launchPath = @"/bin/bash";
     t.arguments = @[@"-c",
-        @"if pgrep -x AssistiveControl >/dev/null; then "
+        @"if pgrep -f 'Assistive Control' >/dev/null; then "
         "defaults write com.apple.universalaccess virtualKeyboardOnOff -bool false; "
-        "killall AssistiveControl 2>/dev/null || true; "
+        "killall 'Assistive Control' 2>/dev/null || true; "
         "else "
         "defaults write com.apple.universalaccess virtualKeyboardOnOff -bool true; "
-        "open -a '/System/Library/Input Methods/AssistiveControl.app'; "
+        "defaults write com.apple.universalaccess virtualKeyboardAutoCapitalization -bool true; "
+        "defaults write com.apple.universalaccess virtualKeyboardAutoSpacing -bool true; "
+        "launchctl kickstart -k gui/$(id -u)/com.apple.AssistiveControl 2>/dev/null || "
+        "open '/System/Library/Input Methods/Assistive Control.app'; "
         "fi"];
     [t launch];
 }
@@ -124,14 +173,29 @@ static NSString *fmt_net(double bps) {
     [self.statusItem.button addSubview:self.barView];
 
     NSMenu *menu = [[NSMenu alloc] init];
-    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.0" action:nil keyEquivalent:@""];
+    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.1 (NativeMetal)" action:nil keyEquivalent:@""];
     self.ipItem = [[NSMenuItem alloc] initWithTitle:@"Wi-Fi IP: ..." action:nil keyEquivalent:@""];
     [menu addItem:self.detailItem];
     [menu addItem:self.ipItem];
     [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *vk = [[NSMenuItem alloc] initWithTitle:@"⌨️ 虚拟键盘（呼出 / 收起）" action:@selector(toggleVirtualKeyboard:) keyEquivalent:@"k"];
+
+    NSMenuItem *vk = [[NSMenuItem alloc] initWithTitle:@"⌨️ Pad 虚拟键盘（呼出 / 收起）" action:@selector(toggleVirtualKeyboard:) keyEquivalent:@"k"];
     vk.target = self;
     [menu addItem:vk];
+
+    NSMenuItem *flip = [[NSMenuItem alloc] initWithTitle:@"🔄 翻转 Pad 模式（横屏 ↔ 竖屏）" action:@selector(togglePortraitPadMode:) keyEquivalent:@"r"];
+    flip.target = self;
+    [menu addItem:flip];
+
+    NSMenuItem *rotSub = [[NSMenuItem alloc] initWithTitle:@"📐 指定旋转角度" action:nil keyEquivalent:@""];
+    NSMenu *rotMenu = [[NSMenu alloc] init];
+    NSMenuItem *r0 = [[NSMenuItem alloc] initWithTitle:@"0° 标准横屏" action:@selector(rotateTo0:) keyEquivalent:@""]; r0.target = self; [rotMenu addItem:r0];
+    NSMenuItem *r90 = [[NSMenuItem alloc] initWithTitle:@"90° 竖屏（Pad 模式）" action:@selector(rotateTo90:) keyEquivalent:@""]; r90.target = self; [rotMenu addItem:r90];
+    NSMenuItem *r180 = [[NSMenuItem alloc] initWithTitle:@"180° 倒置横屏" action:@selector(rotateTo180:) keyEquivalent:@""]; r180.target = self; [rotMenu addItem:r180];
+    NSMenuItem *r270 = [[NSMenuItem alloc] initWithTitle:@"270° 反向竖屏" action:@selector(rotateTo270:) keyEquivalent:@""]; r270.target = self; [rotMenu addItem:r270];
+    rotSub.submenu = rotMenu;
+    [menu addItem:rotSub];
+
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 YudiStats" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
