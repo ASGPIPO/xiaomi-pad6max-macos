@@ -43,8 +43,8 @@
 | **硬件背光（双 KTZ8866）** | 实机验证 | 原生 `AppleARMBacklight` / `corebrightnessd` / 系统亮度滑块；最低亮度防熄灭保护（`24/2047`）与合盖熄屏，双芯片 I2C 0 错误 |
 | **Wi-Fi（QCA6490 / WCN6855）** | 实机验证 | `ath11k` 5 GHz 开机自动连接，实机 `ttfb=0.17s`、局域网加密流 `80.4 Mbps`（`10.1 MB/s`），`stalls=0` |
 | **存储（UFS 3.1 + APFS）** | 实机验证 | Native UFS APFS 持久化；绕过缓存（`F_NOCACHE`）实测顺序读 **`615.7 MB/s`**、顺序写 **`471.8 MB/s`**、4K 随机读 **`10,965 IOPS`（`0.09 ms/IO`）** |
-| **CPU 调频与温控（SM8475）** | 实机验证 | 8 核全在线（1×X2 + 3×A710 + 4×A510），3 簇 EPSS 调频 + L3 + DDR Tier-2 + `MM0` Display BCM；多核加速比 `3.44×` |
-| **触摸屏（Novatek NT36532）** | 实机验证 / 优化中 | QUP0 SE4 SPI4 `28800×18000` 1:1 精准映射；ESD 闪屏恢复后自动重下 TDDI 触控固件开发中（`Stage-4.51`） |
+| **CPU / 内存（SM8475 + LPDDR5）** | 实机验证 | 8 核全在线（1×X2 + 3×A710 + 4×A510），多核加速比 `3.44×`；LPDDR5 实测读取 **`17.17 GB/s`**、写入 **`9.89 GB/s`**、拷贝 **`11.35 GB/s`（R+W `22.70 GB/s`）**；3 簇 EPSS 调频 + L3 + DDR Tier-2 + `MM0` Display BCM |
+| **触摸屏（Novatek NT36532）** | 实机验证 | QUP0 SE4 SPI4 `28800×18000` 1:1 精准映射；`Stage-4.51` 已实现 **`panel recover` 后自动重下 TDDI 触控固件**（实机 `[YUDI-TOUCH] recover rc=0`, `st=4/4`） |
 | **磁吸键盘 & 触控板（Nanosic 803）** | 实机验证 / 优化中 | 键盘 0 丢键、30 s 背光休眠、磁吸合盖休眠已实测；Apple 原生 `Magic Trackpad 2` 多指握手已过（`mt start` 交互调优中） |
 | **视频硬解（VideoToolbox / Iris2）** | 实机验证 / 优化中 | SM8475 `vpu20_4v` + Pixel SMMU SID **`0x2187`** 实机 `StReady (ready=1)`；纯软解 4K H.264 实测 `26.7 FPS`，硬解管线全自动拉起与 4K 压测对比优化中 |
 | **Apple ID / 固定三码 & 蓝牙 / ALS** | 开发中 | 固定 `en0` MAC + `SerialNumber`/`MLB`/`ROM` 适配中；WCN6855 蓝牙与 `TCS3701` 环境光传感器规划中 |
