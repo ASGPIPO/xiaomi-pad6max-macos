@@ -1,0 +1,132 @@
+name: Build yudi macOS 27.3 NativeMetal Addon (A730 + Parallel Shaders)
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: main
+      pagesize:
+        description: Code-signing page size (4096 or 16384)
+        type: string
+        default: "4096"
+
+permissions:
+  contents: read
+
+jobs:
+  build-nativemetal-addon:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
+    steps:
+      - name: Checkout yudi-port-lab (patches)
+        uses: actions/checkout@v4
+        with:
+          path: yudi-port-lab
+
+      - name: Checkout UniXNU core (with NativeMetal submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Apply yudi Adreno 730v3 NativeMetal + Mesa ir3 errata patches
+        run: python3 yudi-port-lab/scripts/apply_yudi_nativemetal_a730_patches.py
+
+      - name: Install Mesa ir3 compiler & Rust build dependencies
+        run: |
+          brew install bison glslang shaderc llvm ninja pkgconf
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          rustup toolchain install 1.98.0-aarch64-apple-darwin --component rust-src
+          rustup component add rust-src --toolchain 1.98.0-aarch64-apple-darwin || true
+          rustup component add rust-src || true
+
+      - name: Build macOS 27.3 NativeMetal NativeAdrenoMetal.bundle + desktop-addon.bin
+        working-directory: UniXNU
+        env:
+          YUDI_PAGESIZE: ${{ inputs.pagesize }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          pagesize = int(os.environ.get("YUDI_PAGESIZE", "4096"))
+          sys.path.insert(0, str(ROOT / "scripts"))
+          spec = importlib.util.spec_from_file_location("bbr", ROOT / "scripts/build-boot-runtime.py")
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          out = ROOT / "out-yudi-nativemetal-addon"
+          out.mkdir(parents=True, exist_ok=True)
+
+          # 1. Build standalone arm64e NativeMetal NativeAdrenoMetal.bundle (zero m2v/Turnip)
+          plugin = bbr.build_native_plugin("macos27", pagesize=pagesize)
+          print("Built NativeMetal plugin at:", plugin, flush=True)
+
+          with tempfile.TemporaryDirectory(prefix="yudi-nm-addon-", dir=out) as td:
+              work = Path(td)
+              # 2. Pack GPUBundles/NativeAdrenoMetal.bundle into NGPUADD2
+              addon = work / "gpuaddon.bin"
+              subprocess.run(
+                  [sys.executable, str(ROOT / "scripts/make-gpu-addon.py"),
+                   "--publish", "--no-daemon", "--prefix", "GPUBundles", "--allow-no-shader-cache", str(addon)],
+                  check=True,
+                  env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
+              )
+
+              # 3. Add bootshim/apfs_boot_util
+              addon = bbr.build_boot_shims(work, addon, pagesize=pagesize)
+
+              # 4. Add bin/unixnu-absentd
+              absent = work / "absent"
+              subprocess.run([sys.executable, str(ROOT / "scripts/absent-service/build.py"), str(absent), "macos27"], check=True)
+              addon2 = work / "absent-addon.bin"
+              subprocess.run([sys.executable, str(ROOT / "scripts/addon-add-dir.py"), str(addon), str(addon2), "bin", str(absent / "bin")], check=True)
+              addon = addon2
+
+              # 5. Add .skipbuddy
+              tpl = work / "user-template"
+              tpl.mkdir()
+              (tpl / ".skipbuddy").write_bytes(b"\n")
+              final_addon = out / "desktop-addon.bin"
+              subprocess.run(
+                  [sys.executable, str(ROOT / "scripts/addon-add-dir.py"),
+                   str(addon), str(final_addon), "Library/User Template/Non_localized", str(tpl)],
+                  check=True,
+              )
+
+              # 6. Extract and verify all page-aligned executable CDHashes
+              verify_dir = work / "verify"
+              verify_dir.mkdir()
+              cdhashes = bbr.addon_hashes(final_addon, verify_dir)
+              report = {
+                  "backend": "native_adreno730",
+                  "pagesize": pagesize,
+                  "addon_bytes": final_addon.stat().st_size,
+                  "cdhashes": cdhashes,
+                  "plugin_trust": json.loads((plugin / "trust.json").read_text()) if (plugin / "trust.json").is_file() else {},
+              }
+              (out / "addon-cdhashes.json").write_text(json.dumps(report, indent=2) + "\n")
+              print("PASS NativeMetal desktop-addon.bin:", report["addon_bytes"], "bytes,", len(cdhashes), "CDHashes:", cdhashes)
+          PY
+
+      - name: Upload NativeMetal desktop-addon.bin and CDHashes (private repos only)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-macos27-nativemetal-addon-p${{ inputs.pagesize }}
+          path: |
+            UniXNU/out-yudi-nativemetal-addon/desktop-addon.bin
+            UniXNU/out-yudi-nativemetal-addon/addon-cdhashes.json
+          retention-days: 7
