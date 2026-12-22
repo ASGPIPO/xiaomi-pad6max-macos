@@ -15,6 +15,7 @@
 
 #include "YudiDsiPacket.h"
 #include "YudiPanelM80Init.h"
+#include "YudiPanelM80Pps.h"
 
 extern "C" int yudi_backlight_set(uint32_t level, int kick_en) __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
@@ -26,6 +27,9 @@ constexpr size_t   kTlmmSize     = 0x00100000u;
 constexpr uint64_t kDsi0Phys     = 0x0ae94000ULL;
 constexpr uint64_t kDsi1Phys     = 0x0ae96000ULL;
 constexpr size_t   kDsiSize      = 0x400u;
+constexpr uint64_t kIntf1Phys    = 0x0ae36000ULL; // MDP (0xae01000) + INTF_1 (0x35000, DSI0)
+constexpr uint64_t kIntf2Phys    = 0x0ae37000ULL; // MDP (0xae01000) + INTF_2 (0x36000, DSI1)
+constexpr size_t   kIntfSize     = 0x400u;
 
 // Last 4 KiB page of the 20 MiB boot splash framebuffer (0xb8000000..0xb93c6000),
 // which is 1:1 mapped in the DPU/Display SMMU and unused once dpu-scanout=2 is active.
@@ -45,6 +49,7 @@ constexpr uint32_t kDsiDmaLen    = 0x004cu;
 constexpr uint32_t kDsiTrigCtrl  = 0x0084u; // dsi.xml 0x080 + 4: bits[3:0] DMA_TRIGGER (4 = SW)
 constexpr uint32_t kDsiTrigDma   = 0x0090u; // dsi.xml 0x08c + 4
 constexpr uint32_t kDsiIntCtrl   = 0x0110u; // dsi.xml 0x10c + 4
+constexpr uint32_t kDsiReset     = 0x0118u; // dsi.xml 0x114 + 4
 constexpr uint32_t kDsiClkCtrl   = 0x011cu; // dsi.xml 0x118 + 4
 constexpr uint32_t kClkDmaOn     = 0x033fu; // AHBS+AHBM+PCLK+MAIN+BYTE+ESC + FORCE_ON_DYN_AHBM/BYTE
 
@@ -78,6 +83,8 @@ struct PanelEsdState {
     MmioWin tlmm;
     MmioWin dsi0;
     MmioWin dsi1;
+    MmioWin intf1;
+    MmioWin intf2;
     MmioWin dmaBuf;
     uint32_t enabled = 0;
     uint32_t started = 0;
@@ -176,6 +183,20 @@ bool sendDsiBroadcastCmd(uint8_t dtype, const uint8_t *payload, size_t dlen) {
     return sendDsiOne(gPanel.dsi0.va, pktLen) && sendDsiOne(gPanel.dsi1.va, pktLen);
 }
 
+// Linux drivers/gpu/drm/msm/dsi/dsi_host.c: dsi_op_mode_config(video, false) + dsi_sw_reset().
+// Without resetting the DSI controller, VIDEO_MODE_ENGINE_BUSY stays latched (0x2008 -> 0x200b)
+// and permanently blocks the CMD-DMA engine.
+void dsiEnterCmdMode(volatile uint32_t *dsi, uint32_t savedCtrl) {
+    wr32(dsi, kDsiCtrl, savedCtrl & ~(kCtrlEn | kCtrlVidEn | kCtrlCmdEn));
+    const uint32_t clk = rd32(dsi, kDsiClkCtrl);
+    wr32(dsi, kDsiClkCtrl, clk | kClkDmaOn);
+    wr32(dsi, kDsiReset, 1u);
+    IOSleep(2);
+    wr32(dsi, kDsiReset, 0u);
+    wr32(dsi, kDsiCtrl, (savedCtrl & ~kCtrlVidEn) | kCtrlEn | kCtrlCmdEn);
+    (void)waitDsiIdle(dsi, kStatusVidBsy, 500u);
+}
+
 int doProbe() {
     if (!gPanel.tlmm.va || !gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.dmaBuf.va)
         return -1;
@@ -183,10 +204,8 @@ int doProbe() {
         return -2;
     const uint32_t saved0 = rd32(gPanel.dsi0.va, kDsiCtrl);
     const uint32_t saved1 = rd32(gPanel.dsi1.va, kDsiCtrl);
-    wr32(gPanel.dsi0.va, kDsiCtrl, (saved0 & ~kCtrlVidEn) | kCtrlEn | kCtrlCmdEn);
-    wr32(gPanel.dsi1.va, kDsiCtrl, (saved1 & ~kCtrlVidEn) | kCtrlEn | kCtrlCmdEn);
-    (void)waitDsiIdle(gPanel.dsi0.va, kStatusVidBsy, 1000u);
-    (void)waitDsiIdle(gPanel.dsi1.va, kStatusVidBsy, 1000u);
+    dsiEnterCmdMode(gPanel.dsi0.va, saved0);
+    dsiEnterCmdMode(gPanel.dsi1.va, saved1);
 
     const uint8_t nopCmd[1] = {0x00u}; // MIPI DCS NOP (non-destructive)
     const int rc = sendDsiBroadcastCmd(0x05u, nopCmd, 1u) ? 0 : -4;
@@ -206,16 +225,19 @@ int doRecover() {
 
     const uint32_t saved0 = rd32(gPanel.dsi0.va, kDsiCtrl);
     const uint32_t saved1 = rd32(gPanel.dsi1.va, kDsiCtrl);
+    const uint32_t savedIntf1 = gPanel.intf1.va ? rd32(gPanel.intf1.va, 0u) : 0u;
+    const uint32_t savedIntf2 = gPanel.intf2.va ? rd32(gPanel.intf2.va, 0u) : 0u;
     gPanel.lastDsi0Ctrl = saved0;
     gPanel.lastDsi1Ctrl = saved1;
 
-    // 1. Pause video mode, keep DSI+CLK+lanes enabled, switch to CMD mode
-    const uint32_t cmd0 = (saved0 & ~kCtrlVidEn) | kCtrlEn | kCtrlCmdEn;
-    const uint32_t cmd1 = (saved1 & ~kCtrlVidEn) | kCtrlEn | kCtrlCmdEn;
-    wr32(gPanel.dsi0.va, kDsiCtrl, cmd0);
-    wr32(gPanel.dsi1.va, kDsiCtrl, cmd1);
-    (void)waitDsiIdle(gPanel.dsi0.va, kStatusVidBsy, 1000u);
-    (void)waitDsiIdle(gPanel.dsi1.va, kStatusVidBsy, 1000u);
+    // 0. Pause DPU INTF_1 & INTF_2 timing engines so DPU stops streaming DSC pixels mid-reset
+    if (gPanel.intf1.va) wr32(gPanel.intf1.va, 0u, 0u);
+    if (gPanel.intf2.va) wr32(gPanel.intf2.va, 0u, 0u);
+    IOSleep(18);
+
+    // 1. Disable video engine + SW reset DSI0/DSI1 so CMD-DMA is unblocked
+    dsiEnterCmdMode(gPanel.dsi0.va, saved0);
+    dsiEnterCmdMode(gPanel.dsi1.va, saved1);
 
     // 2. Exact yudi-dtbo.dts reset sequence on GPIO 0: HIGH 1ms -> LOW 3ms -> HIGH 15ms
     gpioOut(kPinReset, true);  IOSleep(2);
@@ -238,9 +260,18 @@ int doRecover() {
         off += 7u + dlen;
     }
 
-    // 4. Restore DSI0 & DSI1 video mode
-    wr32(gPanel.dsi0.va, kDsiCtrl, saved0);
+    // 3b. Send 128-byte VESA DSC 1.1 PPS packet (dtype 0x0a) required by NT36532 after GPIO reset
+    if (rc == 0 && !sendDsiBroadcastCmd(0x0au, kYudiM80DscPps, sizeof(kYudiM80DscPps))) {
+        rc = -5;
+    }
+
+    // 4. Wait 20ms after Display On + PPS, restore DSI1 (slave) before DSI0 (master) video mode,
+    //    then re-enable DPU INTF_2 & INTF_1 timing engines in sync.
+    IOSleep(20);
     wr32(gPanel.dsi1.va, kDsiCtrl, saved1);
+    wr32(gPanel.dsi0.va, kDsiCtrl, saved0);
+    if (gPanel.intf2.va && savedIntf2) wr32(gPanel.intf2.va, 0u, savedIntf2);
+    if (gPanel.intf1.va && savedIntf1) wr32(gPanel.intf1.va, 0u, savedIntf1);
 
     // 5. Kick KTZ8866 backlight at previous brightness
     if (yudi_backlight_set) {
@@ -291,6 +322,8 @@ extern "C" void yudi_panel_esd_start(void) {
         gPanel.lastRc = -10;
         return;
     }
+    (void)gPanel.intf1.open(kIntf1Phys, kIntfSize);
+    (void)gPanel.intf2.open(kIntf2Phys, kIntfSize);
     gPanel.lastDsi0Ctrl = rd32(gPanel.dsi0.va, kDsiCtrl);
     gPanel.lastDsi1Ctrl = rd32(gPanel.dsi1.va, kDsiCtrl);
     gPanel.bootClk0 = rd32(gPanel.dsi0.va, kDsiClkCtrl);

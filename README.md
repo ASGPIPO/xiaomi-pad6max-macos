@@ -6,17 +6,25 @@
   <a href="#赞赏支持"><img alt="Sponsor" src="https://img.shields.io/badge/sponsor-WeChat-07C160?logo=wechat&logoColor=white"></a>
 </p>
 
-# xiaomi-pad6max-macos (`v0.0.4`)
+# xiaomi-pad6max-macos (`v0.0.5`)
 
 **Xiaomi Pad 6 Max 14（`yudi` / Qualcomm SM8475 / Snapdragon 8+ Gen 1 / 12 GiB LPDDR5）裸机运行 macOS 27.3（`26C5035r`，XNU `12377.121.6`）的开源硬件移植工程。**
 
-> **工程说明：** 本仓库仅托管纯开源板级驱动、SM8475 硬件补丁模块（`scripts/yudi_patches/`）、构建打包脚本、测试套件与架构文档。所有实机验证过的状态与仅主机编译/待实测项目均严格区分，不托管任何 Apple 系统文件或厂商闭源固件。
+> **工程说明：** 本仓库仅托管纯开源板级驱动、SM8475 硬件补丁模块（`scripts/yudi_patches/`）、构建打包脚本、测试套件与架构文档。所有实机验证过的状态与开发中项目均严格区分，不托管任何 Apple 系统文件或厂商闭源固件。
 
-**最新实机里程碑（`v0.0.4` / `Stage-4.21b`）：**
-- **5 GHz Wi-Fi（`QCA6490` / `WCN6855` `ath11k`）开机自动回连 + 无竞态 `en0` MAC 同步**（真实 DHCP 与 HTTPS 收发已验证）
-- **模块化补丁架构重构**（`build-yudi-legacy-display-27.py` 缩减 63%，拆分为 `scripts/yudi_patches/` 独立子系统模块 + `BOOT_LINE_LENGTH <= 1023` / `ir3-debug=noaliastex` / `MSR 0xd51be228` 三道自动构建守护 + 6 项单元测试全过）
-- **磁吸键盘合盖休眠 / 开盖唤醒（`keyboard-hall=1`）**、**键盘背光 30 秒空闲自动休眠**、**触控板轻点点击优化**、**系统亮度滑块最低亮度防熄灭保护（`24/2047`）**
-- 继承 `v0.0.3` 全部实机基线：**`9.43 GiB` 可用内存**、**`2880×1800` 真 120 Hz 零拷贝 DPU**、**Adreno 730v3 Metal GPU（`1,731.5 GFLOPS` / 桌面拖拽 `92.2 FPS`）**、**原生背光滑块**、**双口 USB-C 调试串口 / SSH / 屏幕共享**。
+<p align="center">
+  <img src="docs/assets/yudi_stage450_desktop.jpg" alt="Xiaomi Pad 6 Max 14 running bare-metal macOS 27.3 (Stage-4.50)" width="780">
+</p>
+
+**最新实机里程碑（`v0.0.5` / `Stage-4.50`）：**
+- **8 扬声器（8× `CS35L43`）+ 4 麦克风（`VA_MACRO` DMIC）+ CoreAudio 菜单栏音量滑块（`ShengAudio.driver`）**：直接从 UFS `modem:` 分区加载原厂 Hexagon ADSP（**`143 ms` `StReady`**），实测连续 **191,000+ 帧** 0 断音，Safari / B站 / 抖音网页视频流畅播放有声。
+- **PMIC GLINK 真实电池电量 & USB-C 充电状态**：实测准确读取百分比、电压、电流、温度、循环次数（`100% / 4444 mV / 22.5 °C / 9221/10000 mAh`），支持原生充电图标与提示。
+- **P0 黑屏 ESD 治本修复（`Stage-4.41` `MM0` / `MNOC_HF` Display BCM 投票）**：补齐 `CpuFreqProbe` 遗漏的高频显示总线投票（`mm0_vote=16383 @ 0x50030`），34+ 分钟重度视频+音频+Wi-Fi 拷机 **`esd=(0,0)` 零黑屏**。
+- **P0 `panel recover` 紫条纹彻底根治（`Stage-4.44` `DSC_ENC_0` 硬件校准）**：直读高通 ABL 硬件 `DSC_ENC_0`（`0x0ae81100`）校准 `first_line_bpg_offset=13`、`initial_dec_delay=646`、`scale_increment_interval=533`、`nfl_bpg_offset=1402`、`slice_bpg_offset=977`、`final_offset=4336`，恢复后 **零紫条纹**。
+- **120 Hz 零拷贝 GPU-Composited 缩放 & 切分辨率防黑屏（`Stage-4.48` / `Stage-4.50`）**：`IOMFBScalingLimits` 设为 `1:1` 配合 `2880×1800` 原生零拷贝 `direct fl`（`cp=0`），系统设置切换分辨率不再黑屏；内置 `fixdisp`（`vnode_setsize` + `VNOP_FSYNC`）一键复位显示配置。
+- **实体音量键 / 电源键防卡死修复（`Stage-4.49` / `Stage-4.50` `buttons=1`）**：修复 `SPI 481` 电平触发中断风暴与电源键误触发睡眠，实体音量+/音量- 实测正常调节不卡死。
+- **4K VideoToolbox 硬解（SM8475 `Iris2` / `vpu20_4v`，Pixel SMMU SID `0x2187`）**：修正 SMMU SID 从 `0x2580` → **`0x2187`**，实测 `stats0=6 (StReady) err=0 bad=0 ready=1`。
+- **原生轻量菜单栏系统监控源码（`tools/YudiStats.m`）**：纯 Objective-C / Cocoa，实时显示 CPU%、RAM、UFS SSD 读写速率与 Wi-Fi 上下行速率。
 
 ---
 
@@ -26,19 +34,20 @@
 
 | 子系统 | 状态 | 实测数据与技术说明 |
 | --- | :---: | --- |
-| **启动与内存（12 GiB SKU）** | 实机验证 | 10 GiB 高位单跨度窗口（自动挖空 `HYP Reserved`），`hw.memsize = 10,125,049,856`（**`9.43 GiB`** 可用内存），开机空闲 `4.26 GiB`，内存压缩 `0 B` |
-| **GPU（Adreno 730v3 + Metal）** | 实机验证 | `862 MHz`（`gpu-perf=10`, `bw=9`）；FP32 实测 **`1,731.5 GFLOPS`**，全屏合成 **`398.3 FPS`**，25-tap 毛玻璃 **`294.6 FPS`**，显存 Blit **`51.21 GB/s`**；已修复 OpenGL-on-Metal 断言崩溃 |
-| **显示管线（DPU 8.0.5）** | 实机验证 | `2880×1800` **真 120 Hz** 100% 零拷贝硬件直出（`cp=0, fb=0, slow=0`，SMMU Bank 3 `0` fault）；无 VNC 窗口拖拽 **`92.2 FPS`**；双 DSI 面板 ESD 自愈（`YudiPanelEsd` + DSC 1.1 PPS）联调中 |
-| **硬件背光（双 KTZ8866）** | 实机验证 | 接入原生 `AppleARMBacklight` / `corebrightnessd` / 系统亮度滑块；支持最低亮度保护（`24/2047` 不熄灭）与合盖熄屏，双芯片 I2C 0 错误 |
-| **Wi-Fi（QCA6490 / WCN6855）** | 实机验证 | `ath11k` 5 GHz 开机自动连接、无竞态 `en0` MAC 同步、真实 DHCP 与持续 HTTPS 流量稳定；附 `tools/yudi_perf_tune.sh` 一键关闭 IPv6 优化首包延迟 |
-| **CPU 调频与温控（SM8475）** | 实机验证 | 8 核全在线（4×A510 + 3×A710 + 1×X2），3 簇 EPSS 调频（最高 `3.19 GHz`）+ L3 `1.80 GHz` + DDR Tier-2；空闲 `kernel_task ~5.8%`，待机 `27.5–35.6 °C` |
-| **触摸屏（Novatek NT36532）** | 实机验证 | QUP0 SE4 SPI4 `28800×18000` 1:1 精准映射，插线/电池态一致，15 分钟静置 0 漂移 |
-| **磁吸键盘 & 触控板（Nanosic 803）** | 实机验证 / 升级中 | `ShengKeyboardCover` 键盘 0 丢键、30 s 背光休眠、磁吸合盖休眠/开盖唤醒已实测；Apple 原生 `Magic Trackpad 2`（Frame `0x31`）多指手势驱动开发中 |
-| **USB-C 调试、存储与安全** | 实机验证 | 自研轮询双口 USB2 CDC-ACM（Port 0 控制台 + Port 1 `sshd`）、Native UFS APFS 持久化（~`1,275 MB/s`）、SIP / AMFI / CS 完整开启 |
-| **视频硬解 / 硬编（VideoToolbox）** | 开发中 | SM8475 Venus / Iris2（`0xaa00000`, `vpu20_4v`, SID `0x2180`, carveout `0x85700000`）：目标打通 **H.264 / HEVC / VP9 / AV1 4K VideoToolbox 硬解硬编 + Metal 零拷贝合成**（含动态壁纸） |
-| **环境光传感器（ALS）** | 规划中 | SM8475 SSC/SLPI 传感器通道挂载至 macOS 自动亮度调节 |
-| **实体按键（音量 / 电源键）** | 开发中 | PMK8350 PON（Power / Vol-）+ PM8350 GPIO6（Vol+）适配 SM8475 PDC v2.7（`0x20700`）中断使能 |
-| **ADSP 音频 / 麦克风 / 电量 / 蓝牙** | 规划中 | PMIC GLINK 真实电池电量、AudioReach 扬声器/麦克风、WCN6855 蓝牙与 Wi-Fi 共存 |
+| **启动与内存（12 GiB SKU）** | 实机验证 | 10 GiB 高位单跨度窗口（自动挖空 `HYP Reserved`），`hw.memsize = 10,125,049,856`（**`9.43 GiB`** 可用内存），内存压缩 `0 B`；`yudi-auto=1` 自动拉起 ADSP / 音频 / 电池 |
+| **GPU（Adreno 730v3 + Metal）** | 实机验证 | Turnip Metal 统一内存（`WorkingSet 2048 MB`）；实机 `2880×1800` 离屏 Metal 渲染 **`1568.2 FPS`（`0.64 ms/帧`）**，Compute FP32 **`235.0 GFLOPS`**，`GPU F0` 零故障 |
+| **显示管线（DPU 8.0.5 + 双 DSI DSC 1.1）** | 实机验证 | `2880×1800` **真 120 Hz** 100% 零拷贝硬件直出（`direct fl`, `cp=0`）；`MM0` Display BCM 投票根治高频黑屏；`DSC_ENC_0` 实测校准 PPS 彻底消除恢复紫条纹；切换分辨率不再黑屏 |
+| **8 扬声器 + 4 麦克风（ADSP + CS35L43）** | 实机验证 | Hexagon ADSP **`143 ms`** 就绪（UFS `modem:` 加载 26 段），8× `CS35L43` SmartPA + 4× DMIC + `ShengAudio.driver` CoreAudio 插件，Safari / B站 / 抖音播放流畅有声 |
+| **电池与充电（PMIC GLINK）** | 实机验证 | 真实百分比、电压、电流、温度、循环次数与 USB-C 充电状态上报，系统菜单栏原生电量/充电图标正常 |
+| **实体按键（音量 / 电源键）** | 实机验证 | `ButtonProbe`（`buttons=1`）修复 `SPI 481` 电平中断风暴，实机音量+ / 音量- 调节正常、零卡死 |
+| **硬件背光（双 KTZ8866）** | 实机验证 | 原生 `AppleARMBacklight` / `corebrightnessd` / 系统亮度滑块；最低亮度防熄灭保护（`24/2047`）与合盖熄屏，双芯片 I2C 0 错误 |
+| **Wi-Fi（QCA6490 / WCN6855）** | 实机验证 | `ath11k` 5 GHz 开机自动连接，实机 `ttfb=0.17s`、局域网加密流 `80.4 Mbps`（`10.1 MB/s`），`stalls=0` |
+| **存储（UFS 3.1 + APFS）** | 实机验证 | Native UFS APFS 持久化；绕过缓存（`F_NOCACHE`）实测顺序读 **`615.7 MB/s`**、顺序写 **`471.8 MB/s`**、4K 随机读 **`10,965 IOPS`（`0.09 ms/IO`）** |
+| **CPU 调频与温控（SM8475）** | 实机验证 | 8 核全在线（1×X2 + 3×A710 + 4×A510），3 簇 EPSS 调频 + L3 + DDR Tier-2 + `MM0` Display BCM；多核加速比 `3.44×` |
+| **触摸屏（Novatek NT36532）** | 实机验证 / 优化中 | QUP0 SE4 SPI4 `28800×18000` 1:1 精准映射；ESD 闪屏恢复后自动重下 TDDI 触控固件开发中（`Stage-4.51`） |
+| **磁吸键盘 & 触控板（Nanosic 803）** | 实机验证 / 优化中 | 键盘 0 丢键、30 s 背光休眠、磁吸合盖休眠已实测；Apple 原生 `Magic Trackpad 2` 多指握手已过（`mt start` 交互调优中） |
+| **视频硬解（VideoToolbox / Iris2）** | 实机验证 / 优化中 | SM8475 `vpu20_4v` + Pixel SMMU SID **`0x2187`** 实机 `StReady (ready=1)`；纯软解 4K H.264 实测 `26.7 FPS`，硬解管线全自动拉起与 4K 压测对比优化中 |
+| **Apple ID / 固定三码 & 蓝牙 / ALS** | 开发中 | 固定 `en0` MAC + `SerialNumber`/`MLB`/`ROM` 适配中；WCN6855 蓝牙与 `TCS3701` 环境光传感器规划中 |
 
 ---
 
@@ -47,13 +56,15 @@
 - `package/`：板级内核驱动源码
   - `YudiTouchProbe.cpp`：SM8475 QUP0 SE4 SPI4 + Novatek NT36532 触控驱动
   - `YudiUsbCdc.cpp`：DWC3 轮询双口 USB2 CDC-ACM（Port 0 控制台/遥测 + Port 1 `sshd` 桥接）
-  - `YudiPanelEsd.cpp` / `YudiDsiPacket.h` / `YudiPanelM80Init.h`：双 DSI 面板 ESD 监测与自愈引擎
+  - `YudiPanelEsd.cpp` / `YudiDsiPacket.h` / `YudiPanelM80Init.h` / `YudiPanelM80Pps.h`：双 DSI 面板 ESD 监测、硬件校准 DSC 1.1 PPS 与无紫条纹自愈引擎
+  - `YudiAudioProbe.cpp` / `YudiAudioReach.c` / `YudiCs35l43.c` / `YudiBattery.cpp` / `YudiBattmgr.c`：Hexagon ADSP、8× `CS35L43` 扬声器、4× DMIC 与 PMIC GLINK 电池驱动
+  - `YudiTrackpadMT.h`：原生 Apple Magic Trackpad 2 多点触控报告协议实现
 - `scripts/`：构建与安全守护脚本
-  - `scripts/yudi_patches/`：按子系统拆分的 SM8475 / `yudi` 模块化补丁（`keyboard.py`、`backlight.py`、`usb_dwc3.py`、`cpufreq_thermal.py`、`adsp.py`）
+  - `scripts/yudi_patches/`：按子系统拆分的 SM8475 / `yudi` 模块化补丁（`keyboard.py`、`backlight.py`、`usb_dwc3.py`、`cpufreq_thermal.py`、`adsp.py`、`buttons.py`、`video_venus.py`）
   - `build-yudi-legacy-display-27.py`、`build-yudi-adreno730-kits.py`、`build_yudi_boot_image.py`（内置 3 道防错守护）、`patch_yudi_adt.py`（无损 ADT 补丁工具）
 - `patches/`：`yudi-a730-errata.patch`（Mesa Turnip Adreno 730v3 勘误补丁）
-- `tools/`：宿主机零持久化调试、投屏与性能优化工具（`yudi_port0.py`、`yudi_ssh.sh`、`yudi_vnc_bridge.py`、`yudi_perf_tune.sh`、`yudi_browser_gpu.sh` 等）
-- `configs/` / `firmware/` / `probe/` / `tests/`：板级配置、UEFI 交接脚本、只读探针与自动化测试套件
+- `tools/`：宿主机调试、性能优化与原生轻量菜单栏系统监控（`YudiStats.m`、`yudi_port0.py`、`yudi_ssh.sh`、`yudi_vnc_bridge.py`、`yudi_perf_tune.sh` 等）
+- `configs/` / `firmware/` / `probe/` / `tests/`：板级配置、UEFI 交接脚本、只读探针与 27 项自动化测试套件
 - `docs/`：[原生体验路线图](docs/NATIVE_EXPERIENCE_GAP_AND_ROADMAP.md)、[重建与恢复手册](docs/REBUILD_AND_RESTORE.md)、[启动可靠性记录](docs/BOOT_RELIABILITY_LOG.md)、[系统架构说明](docs/ARCHITECTURE.md)
 
 ---

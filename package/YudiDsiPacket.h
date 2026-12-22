@@ -26,17 +26,19 @@ static inline size_t yudi_dsi_encode_cmd_dma(
         return 4u;
     }
 
-    /* DCS Long Write (0x39) or Generic Long Write (0x29) */
+    /* DCS Long Write (0x39) or Generic Long Write (0x29):
+     * Qualcomm DSI 6G embedded DMA requires BIT(6) (0x40) for long packets + BIT(7) (0x80) LAST,
+     * and 0xff padding to 4-byte boundary (Linux drivers/gpu/drm/msm/dsi/dsi_host.c dsi_cmd_dma_add). */
     const size_t total = (4u + dlen + 3u) & ~3u;
     if (total > dst_cap)
         return 0;
     dst[0] = (uint8_t)(dlen & 0xffu);
     dst[1] = (uint8_t)((dlen >> 8) & 0xffu);
     dst[2] = dtype;
-    dst[3] = 0x80u; /* LAST=1, VC=0, BTA=0 */
+    dst[3] = 0xc0u; /* LAST=1 (BIT 7) | LONG_PKT=1 (BIT 6), VC=0, BTA=0 */
     memcpy(dst + 4u, payload, dlen);
     for (size_t i = 4u + dlen; i < total; ++i)
-        dst[i] = 0u;
+        dst[i] = 0xffu;
     return total;
 }
 
