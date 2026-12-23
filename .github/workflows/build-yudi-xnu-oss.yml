@@ -11,6 +11,13 @@ on:
         description: Use GitHub Actions cache for XNU feeds and build tree
         type: boolean
         default: true
+      runner:
+        description: Runner label (self-hosted or macos-26)
+        type: choice
+        options:
+          - self-hosted
+          - macos-26
+        default: self-hosted
 
 permissions:
   contents: read
@@ -49,10 +56,9 @@ jobs:
 
   xnu-build-macos26:
     needs: preflight-audit
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 300
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: 1
       UNIXNU_IPSW_JOBS: 16
       UNIXNU_XNU_TARGET: macosx
@@ -81,7 +87,29 @@ jobs:
 
       - name: Install macOS kernel build dependencies
         run: |
-          brew install dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              XCODE_DEV=$(xcode-select -p)
+            fi
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          NEED_BREW=""
+          for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+          done
+          if [ -n "$NEED_BREW" ]; then
+            brew install $NEED_BREW
+          fi
           echo 'Skipping ipsw install (open-source --skip-prelink mode)'
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           xcodebuild -version
