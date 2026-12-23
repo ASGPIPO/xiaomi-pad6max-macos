@@ -1,0 +1,296 @@
+name: yudi Self-Hosted M1 Pro NativeMetal V3 Addon Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: main
+      pagesize:
+        description: Code-signing page size (4096 or 16384)
+        type: string
+        default: "4096"
+      extra_tag:
+        description: Optional label suffix
+        type: string
+        default: v3
+
+permissions:
+  contents: write
+
+concurrency:
+  group: yudi-selfhosted-xnu
+  cancel-in-progress: false
+
+jobs:
+  build-nativemetal-selfhosted:
+    runs-on: self-hosted
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      GITHUB_TOKEN: ${{ github.token }}
+      RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
+      PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+      RUSTUP_DIST_SERVER: https://mirrors.tuna.tsinghua.edu.cn/rustup
+      RUSTUP_UPDATE_ROOT: https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+    steps:
+      - name: Configure toolchain (Rust, Bison, Pkgconf, LLVM, Python)
+        run: |
+          set -euo pipefail
+          WS="${HOME}/yudi-ci-ws"
+          TOOLS="${HOME}/yudi-tools"
+          mkdir -p "$WS" "$TOOLS/bin"
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+
+          # Xcode selection
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          else
+            XCODE_DEV=$(xcode-select -p)
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+
+          export PATH="$HOME/.cargo/bin:$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+
+          # Bootstrap Rust via rustup from Tsinghua TUNA if missing
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "Installing rustup from Tsinghua TUNA..."
+            curl -fL --connect-timeout 15 --max-time 180 \
+              https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/aarch64-apple-darwin/rustup-init \
+              -o /tmp/rustup-init
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --no-modify-path --default-toolchain 1.98.0-aarch64-apple-darwin \
+              || /tmp/rustup-init -y --no-modify-path --default-toolchain stable
+            rm -f /tmp/rustup-init
+          fi
+          rustup toolchain install 1.98.0-aarch64-apple-darwin --component rust-src || rustup component add rust-src
+          rustup component add rust-src --toolchain 1.98.0-aarch64-apple-darwin || true
+          rustup component add rust-src || true
+
+          # Configure TUNA cargo crates.io mirror for fast offline-safe crate fetches
+          mkdir -p "$HOME/.cargo"
+          cat > "$HOME/.cargo/config.toml" <<'CARGO'
+          [source.crates-io]
+          replace-with = 'tuna'
+          [source.tuna]
+          registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
+          CARGO
+
+          # Ensure bison >= 3 (TUNA bottle if system bison is 2.3)
+          if [ ! -x "$TOOLS/bison/bin/bison" ]; then
+            echo "Installing bison 3.8.2 from TUNA bottle..."
+            BISON_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          info = json.loads(urllib.request.urlopen("https://formulae.brew.sh/api/formula/bison.json", timeout=20).read())
+          files = info["bottle"]["stable"]["files"]
+          for tag in ("arm64_tahoe", "arm64_sequoia", "arm64_sonoma"):
+              if tag in files:
+                  ver = info["versions"]["stable"]
+                  print(f"https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/bison-{ver}.{tag}.bottle.tar.gz")
+                  break
+          PY
+            )
+            if [ -n "$BISON_URL" ]; then
+              rm -rf "$TOOLS/bison" && mkdir -p "$TOOLS/bison"
+              curl -fL --connect-timeout 10 --max-time 120 "$BISON_URL" -o /tmp/bison.tgz
+              tar -xzf /tmp/bison.tgz --strip-components=2 -C "$TOOLS/bison"
+              rm -f /tmp/bison.tgz
+            fi
+          fi
+          [ -x "$TOOLS/bison/bin/bison" ] && ln -sf "$TOOLS/bison/bin/bison" "$TOOLS/bin/bison"
+          [ -d "$TOOLS/bison/share/bison" ] && echo "BISON_PKGDATADIR=$TOOLS/bison/share/bison" >> "$GITHUB_ENV"
+
+          # Ensure pkgconf (TUNA bottle if missing)
+          if ! command -v pkg-config >/dev/null 2>&1 && ! command -v pkgconf >/dev/null 2>&1; then
+            echo "Installing pkgconf from TUNA bottle..."
+            PKG_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          info = json.loads(urllib.request.urlopen("https://formulae.brew.sh/api/formula/pkgconf.json", timeout=20).read())
+          files = info["bottle"]["stable"]["files"]
+          for tag in ("arm64_tahoe", "arm64_sequoia", "arm64_sonoma"):
+              if tag in files:
+                  ver = info["versions"]["stable"]
+                  print(f"https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/pkgconf-{ver}.{tag}.bottle.tar.gz")
+                  break
+          PY
+            )
+            if [ -n "$PKG_URL" ]; then
+              rm -rf "$TOOLS/pkgconf" && mkdir -p "$TOOLS/pkgconf"
+              curl -fL --connect-timeout 10 --max-time 120 "$PKG_URL" -o /tmp/pkgconf.tgz
+              tar -xzf /tmp/pkgconf.tgz --strip-components=2 -C "$TOOLS/pkgconf"
+              rm -f /tmp/pkgconf.tgz
+              # Relocate libpkgconf dylib if needed
+              for f in "$TOOLS/pkgconf/bin/pkgconf" "$TOOLS/pkgconf/lib/"*.dylib; do
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                chmod u+w "$f" 2>/dev/null || true
+                for dep in $(otool -L "$f" | awk '/@@HOMEBREW_PREFIX@@|@@HOMEBREW_CELLAR@@|\/opt\/homebrew\//{print $1}'); do
+                  db=$(basename "$dep")
+                  if [ -e "$TOOLS/pkgconf/lib/$db" ]; then
+                    if [[ "$f" == */bin/* ]]; then
+                      install_name_tool -change "$dep" "@loader_path/../lib/$db" "$f" 2>/dev/null || true
+                    else
+                      install_name_tool -change "$dep" "@loader_path/$db" "$f" 2>/dev/null || true
+                    fi
+                  fi
+                done
+                codesign --force --sign - "$f" 2>/dev/null || true
+              done
+              ln -sf "$TOOLS/pkgconf/bin/pkgconf" "$TOOLS/bin/pkgconf"
+              ln -sf "$TOOLS/pkgconf/bin/pkgconf" "$TOOLS/bin/pkg-config"
+            fi
+          fi
+
+          # Probe git mirror just like build-yudi-selfhosted.yml
+          for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+            git config --global --unset-all "$k" 2>/dev/null || true
+          done
+          for gp in "https://github.com/" "https://ghfast.top/https://github.com/" "https://kkgithub.com/" "https://hk.gh-proxy.com/https://github.com/" "https://ghproxy.net/https://github.com/"; do
+            if GIT_TERMINAL_PROMPT=0 curl -sf --connect-timeout 5 --max-time 10 "${gp}UniXNU/UniXNU.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+              if [ "$gp" != "https://github.com/" ]; then
+                git config --global "url.${gp}.insteadOf" "https://github.com/"
+              fi
+              echo "Using git prefix: $gp"
+              break
+            fi
+          done
+
+          echo "=== VERIFIED NATIVEMETAL TOOLCHAIN ==="
+          python3 --version
+          rustc --version
+          cargo --version
+          ninja --version
+          cmake --version | head -n 1
+          bison --version | head -n 1
+          pkg-config --version || true
+          llvm-objcopy --version | head -n 1
+
+      - name: Sync yudi-port-lab and apply A730 NativeMetal V3 patches
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          git -C yudi-port-lab fetch --prune origin
+          git -C yudi-port-lab checkout --force "${GITHUB_SHA}"
+          git -C yudi-port-lab clean -fdx
+
+          # Reset NativeMetal & adreno-compiler-inputs in shared UniXNU checkout cleanly before patching
+          git -C UniXNU checkout -- scripts/data/adreno-compiler-inputs.json || true
+          rm -f UniXNU/patches/mesa/yudi-a730-errata.patch
+          git -C UniXNU/drivers/NativeMetal checkout -- .
+          git -C UniXNU/drivers/NativeMetal clean -fd
+          echo "NativeMetal HEAD: $(git -C UniXNU/drivers/NativeMetal log --oneline -n 1)"
+
+          python3 yudi-port-lab/scripts/apply_yudi_nativemetal_a730_patches.py
+
+      - name: Build NativeMetal V3 desktop-addon.bin (A730 + Parallel Shaders + A2D Rot)
+        env:
+          YUDI_PAGESIZE: ${{ inputs.pagesize }}
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/UniXNU"
+          python3 - <<'PY'
+          import importlib.util, json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          pagesize = int(os.environ.get("YUDI_PAGESIZE", "4096"))
+          sys.path.insert(0, str(ROOT / "scripts"))
+          spec = importlib.util.spec_from_file_location("bbr", ROOT / "scripts/build-boot-runtime.py")
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          out = ROOT / f"out-yudi-nativemetal-v3-p{pagesize}"
+          out.mkdir(parents=True, exist_ok=True)
+
+          # 1. Build standalone arm64e NativeMetal NativeAdrenoMetal.bundle
+          plugin = bbr.build_native_plugin("macos27", pagesize=pagesize)
+          print("Built NativeMetal V3 plugin at:", plugin, flush=True)
+
+          with tempfile.TemporaryDirectory(prefix="yudi-nm-addon-", dir=out) as td:
+              work = Path(td)
+              addon = work / "gpuaddon.bin"
+              subprocess.run(
+                  [sys.executable, str(ROOT / "scripts/make-gpu-addon.py"),
+                   "--publish", "--no-daemon", "--prefix", "GPUBundles", "--allow-no-shader-cache", str(addon)],
+                  check=True,
+                  env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
+              )
+              addon = bbr.build_boot_shims(work, addon, pagesize=pagesize)
+
+              absent = work / "absent"
+              subprocess.run([sys.executable, str(ROOT / "scripts/absent-service/build.py"), str(absent), "macos27"], check=True)
+              addon2 = work / "absent-addon.bin"
+              subprocess.run([sys.executable, str(ROOT / "scripts/addon-add-dir.py"), str(addon), str(addon2), "bin", str(absent / "bin")], check=True)
+              addon = addon2
+
+              tpl = work / "user-template"
+              tpl.mkdir()
+              (tpl / ".skipbuddy").write_bytes(b"\n")
+              final_addon = out / "desktop-addon.bin"
+              subprocess.run(
+                  [sys.executable, str(ROOT / "scripts/addon-add-dir.py"),
+                   str(addon), str(final_addon), "Library/User Template/Non_localized", str(tpl)],
+                  check=True,
+              )
+
+              verify_dir = work / "verify"
+              verify_dir.mkdir()
+              cdhashes = bbr.addon_hashes(final_addon, verify_dir)
+              report = {
+                  "backend": "native_adreno730_v3",
+                  "nativemetal_rev": subprocess.check_output(["git", "-C", "drivers/NativeMetal", "rev-parse", "--short", "HEAD"], text=True).strip(),
+                  "pagesize": pagesize,
+                  "addon_bytes": final_addon.stat().st_size,
+                  "cdhashes": cdhashes,
+                  "plugin_trust": json.loads((plugin / "trust.json").read_text()) if (plugin / "trust.json").is_file() else {},
+              }
+              (out / "addon-cdhashes.json").write_text(json.dumps(report, indent=2) + "\n")
+              print("PASS NativeMetal V3 desktop-addon.bin:", report["addon_bytes"], "bytes,", len(cdhashes), "CDHashes")
+          PY
+
+      - name: Upload NativeMetal V3 desktop-addon.bin to ci-artifacts Release
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          PS="${{ inputs.pagesize }}"
+          SFX="${{ inputs.extra_tag }}"
+          OUT_DIR="UniXNU/out-yudi-nativemetal-v3-p${PS}"
+          TARBALL="yudi-nativemetal-${SFX}-p${PS}-${GITHUB_RUN_ID}.tar.zst"
+          tar -cf - -C "$OUT_DIR" desktop-addon.bin addon-cdhashes.json | zstd -T0 -3 -o "$TARBALL"
+          ls -lh "$TARBALL"
+
+          python3 - "$TARBALL" <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          tarball = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          tag = "ci-artifacts"
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "yudi-selfhosted-ci"}
+          def api(method, url, data=None, content_type="application/json"):
+              h = dict(headers)
+              if data is not None:
+                  h["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              with urllib.request.urlopen(req, timeout=300) as r:
+                  return json.loads(r.read().decode())
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases", json.dumps({"tag_name": tag, "name": "Yudi Self-Hosted CI Artifacts", "prerelease": True}).encode())
+          for a in rel.get("assets", []):
+              if a["name"] == os.path.basename(tarball):
+                  urllib.request.urlopen(urllib.request.Request(a["url"], headers=headers, method="DELETE"), timeout=60).read()
+          upload_url = rel["upload_url"].split("{")[0] + f"?name={os.path.basename(tarball)}"
+          blob = open(tarball, "rb").read()
+          res = api("POST", upload_url, blob, content_type="application/zstd")
+          print(f"UPLOADED: {res['browser_download_url']} ({len(blob)} bytes)")
+          PY

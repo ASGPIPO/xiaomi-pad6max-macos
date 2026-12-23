@@ -110,7 +110,19 @@ def main() -> None:
         "--output",
         str(args.output),
     ]
-    for root in prelink["roots"]:
+    roots = list(prelink["roots"])
+    for extra_root in (
+        "com.apple.driver.usb.networking",
+        "com.apple.driver.AppleUSBDeviceNCM",
+        "com.apple.driver.usb.cdc",
+        "com.apple.driver.usb.cdc.ncm",
+        "com.apple.driver.usb.cdc.ecm",
+        "com.apple.driver.usb.ethernet.asix",
+        "com.apple.driver.usb.realtek8153patcher",
+    ):
+        if extra_root not in roots:
+            roots.append(extra_root)
+    for root in roots:
         cmd += ["--root", root]
     esi = prelink.get("early_security_init")
     if esi:
