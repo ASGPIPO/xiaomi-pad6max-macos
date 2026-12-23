@@ -76,6 +76,8 @@
 
 @interface YudiStatsApp : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *statusItem;
+@property (strong) NSStatusItem *flipItem;
+@property (strong) NSStatusItem *kbdItem;
 @property (strong) YudiBarView *barView;
 @property (strong) NSMenuItem *detailItem;
 @property (strong) NSMenuItem *ipItem;
@@ -168,12 +170,27 @@ static NSString *fmt_net(double bps) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    // 1. Direct visible top-bar button: ⌨️ Pad Virtual Keyboard (one tap)
+    self.kbdItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    self.kbdItem.button.title = @"⌨️";
+    self.kbdItem.button.toolTip = @"Pad 虚拟键盘（点击呼出 / 收起）";
+    self.kbdItem.button.target = self;
+    self.kbdItem.button.action = @selector(toggleVirtualKeyboard:);
+
+    // 2. Direct visible top-bar button: 🔄 Flip Pad Mode (one tap 0° ↔ 90°)
+    self.flipItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    self.flipItem.button.title = @"🔄";
+    self.flipItem.button.toolTip = @"翻转 Pad 模式（点击切换横屏 ↔ 竖屏）";
+    self.flipItem.button.target = self;
+    self.flipItem.button.action = @selector(togglePortraitPadMode:);
+
+    // 3. Compact 2-row hardware stats bar (CPU | RAM | SSD | Up/Down)
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:182.0];
     self.barView = [[YudiBarView alloc] initWithFrame:NSMakeRect(0, 0, 182, 22)];
     [self.statusItem.button addSubview:self.barView];
 
     NSMenu *menu = [[NSMenu alloc] init];
-    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.1 (NativeMetal)" action:nil keyEquivalent:@""];
+    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.2 (NativeMetal)" action:nil keyEquivalent:@""];
     self.ipItem = [[NSMenuItem alloc] initWithTitle:@"Wi-Fi IP: ..." action:nil keyEquivalent:@""];
     [menu addItem:self.detailItem];
     [menu addItem:self.ipItem];

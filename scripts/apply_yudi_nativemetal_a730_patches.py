@@ -67,6 +67,26 @@ def main() -> None:
         "if (chip_id != NM_AIR_CHIP_ADRENO_730 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {",
         "air_to_nir_cabi.cpp allow A730",
     )
+    # A730 (a7xx_gen1) shares the A740 early-preamble HW-VSC erratum: disable has_early_preamble on A730!
+    patch_replace(
+        nm / "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
+        "} else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&\n"
+        "               (!a740_early_preamble_enabled() || early_preamble_disabled())) {",
+        "} else if ((chip_id == NM_AIR_CHIP_ADRENO_730 || chip_id == NM_AIR_CHIP_ADRENO_740) &&\n"
+        "               (!a740_early_preamble_enabled() || early_preamble_disabled())) {",
+        "air_to_nir_cabi.cpp disable has_early_preamble on A730 (fixes lockscreen clock glitch)",
+    )
+
+    # 3b. emitter.cpp: treat A730 alongside A740 for UBWC/UCHE coherency & sysmem/FB-fetch guards
+    em_path = nm / "cpp/pm4-a740/src/emitter.cpp"
+    em_text = em_path.read_text()
+    em_old = "limits.chip_id == NM_ADRENO740_CHIP_ID"
+    em_new = "(limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID)"
+    if em_new not in em_text:
+        cnt = em_text.count(em_old)
+        assert cnt >= 8, f"Expected >=8 emitter.cpp A740 chip_id checks, found {cnt}"
+        em_path.write_text(em_text.replace(em_old, em_new))
+        print(f"PATCHED: emitter.cpp ({cnt} A740 chip_id checks extended to A730)")
 
     # 4. compiler-shim: allow NM_ADRENO730_CHIP_ID
     patch_replace(
