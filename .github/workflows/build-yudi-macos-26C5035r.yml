@@ -122,12 +122,13 @@ jobs:
 
       - name: Stage yudi macOS 27.3 (26C5035r) device definition
         run: |
-          git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3
+          git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3 drivers/QcaBluetooth
           mkdir -p yudi-device/configs yudi-device/scripts/policies/macos-27.3-26C5035r yudi-device/package yudi-device/patches/xnu-12377 yudi-device/drivers yudi-device/firmware/novatek
           cp -r UniXNU-sheng/package/* yudi-device/package/
           cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
           cp -r UniXNU-sheng/drivers/ShengHidInput yudi-device/drivers/
           cp -r UniXNU-sheng/drivers/QcomDwc3 yudi-device/drivers/
+          cp -r UniXNU-sheng/drivers/QcaBluetooth yudi-device/drivers/
           cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/
           cp UniXNU-sheng/scripts/legacy-display-26C5035r.json yudi-device/scripts/
           cp UniXNU-sheng/scripts/software-aes-26C5035r.json yudi-device/scripts/

@@ -1460,12 +1460,40 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
     return ok;
 }
 ''')
-    # SM8475 Apps SMMU: only EL1 non-secure context banks < 28 are accessible (bank 26 dedicated to BT bypass).
+    # SM8475 Apps SMMU: only EL1 non-secure context banks < 28 are accessible; dynamically pick a free bank in 21..27
+    # (never hardcode a single bank like 26 that may be TZ/HYP-owned or collide with Audio/CDC/Wi-Fi).
     smmu_bypass_h = (KITS / 'SmmuBypass.h').read_text()
     require('if (count > 128) count = 128;' in smmu_bypass_h and 'p.bank = banks - 1;' in smmu_bypass_h,
             'SmmuBypass.h missing expected SM8550 bank selection')
     smmu_bypass_h = smmu_bypass_h.replace('if (count > 128) count = 128;', 'if (count > 120) count = 120;', 1)
-    smmu_bypass_h = smmu_bypass_h.replace('p.bank = banks - 1;', 'p.bank = (banks > 26u) ? 26u : (banks - 1u);', 1)
+    smmu_bypass_h = smmu_bypass_h.replace(
+        '    p.bank = banks - 1;\n',
+        '    uint64_t used_banks[2] = {0, 0};\n'
+        '    for (unsigned i = 0; i < count; ++i) {\n'
+        '        uint32_t smr0 = io->rd(io->ctx, 0x800 + 4 * i);\n'
+        '        if (!(smr0 & 0x80000000u)) continue;\n'
+        '        uint32_t s2cr0 = io->rd(io->ctx, 0xc00 + 4 * i);\n'
+        '        if (((s2cr0 >> 16) & 3u) == 0u) {\n'
+        '            unsigned b0 = s2cr0 & 127u;\n'
+        '            used_banks[b0 / 64u] |= 1ull << (b0 % 64u);\n'
+        '            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 28u) {\n'
+        '                p.bank = b0;\n'
+        '            }\n'
+        '        }\n'
+        '    }\n'
+        '    if (p.bank == 0u) {\n'
+        '        unsigned chosen_b = 0xffffffffu;\n'
+        '        for (unsigned b = 21u; b < banks && b < 28u; ++b) {\n'
+        '            if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n'
+        '            if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n'
+        '            chosen_b = b;\n'
+        '            break;\n'
+        '        }\n'
+        '        if (chosen_b == 0xffffffffu) { p.error = "no free SM8475 EL1 bypass bank (<28)"; return p; }\n'
+        '        p.bank = chosen_b;\n'
+        '    }\n',
+        1,
+    )
     (BT_OUT / 'SmmuBypass.h').write_text(smmu_bypass_h)
 
     # WCN6855 firmware loader: allow hpbtfwXX.tlv / hpnvXX.bin / hpnvXX.bXXX (and hmt*), checking both ngpu and user data dir.
@@ -1543,7 +1571,9 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          '            if(stage<0 || stage>=50)break;\n'
          '            waitUntil(nullptr,nowNs(nullptr)+50000000ULL);\n'
          '        }\n'
-         '    }'),
+         '    }\n'
+         '    /* Ensure YudiUsbCdc (Port 0) and SSH are online before touching QUP2/SMMU during boot. */\n'
+         '    if (nowNs(nullptr) < 40000000000ULL) waitUntil(nullptr, 40000000000ULL);'),
         ('        if(node && wire==1 && baud==3200000) {\n'
          '            published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&\n'
          '                node->setProperty("local-mac-address",bt.address,6);\n'
@@ -1574,6 +1604,38 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          '        if(!dtOk && encData)encData->release();\n'
          '        if(!dtOk && spdData)spdData->release();\n'
          '        if(node)node->release();'),
+        ('extern "C" void sheng_bluetooth_probe(void) {\n'
+         '    unsigned enabled=0;\n'
+         '    if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;\n'
+         '    uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;\n'
+         '    native_bluetooth_stats[0]=1;\n'
+         '    if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;return;}\n'
+         '    PE_parse_boot_argn("log-bluetooth",&bt.log,sizeof(bt.log));\n'
+         '    if(bt.log>=2)native_bluetooth_boot_text=static_cast<char *>(IOMallocData(8192));\n'
+         '    thread_t thread=nullptr;\n'
+         '    if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+         '    else native_bluetooth_stats[0]=3;\n'
+         '    if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+         '}',
+         'extern "C" int yudi_bt_launch(unsigned logLevel) {\n'
+         '    uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return -EALREADY;\n'
+         '    native_bluetooth_stats[0]=1;\n'
+         '    if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;return -ENOENT;}\n'
+         '    bt.log=logLevel;\n'
+         '    if(bt.log>=2 && !native_bluetooth_boot_text)native_bluetooth_boot_text=static_cast<char *>(IOMallocData(8192));\n'
+         '    thread_t thread=nullptr;\n'
+         '    if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+         '    else {native_bluetooth_stats[0]=3;return -ENOMEM;}\n'
+         '    if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+         '    return 0;\n'
+         '}\n'
+         'extern "C" void sheng_bluetooth_probe(void) {\n'
+         '    unsigned enabled=0;\n'
+         '    if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;\n'
+         '    unsigned logLevel=0;\n'
+         '    (void)PE_parse_boot_argn("log-bluetooth",&logLevel,sizeof(logLevel));\n'
+         '    (void)yudi_bt_launch(logLevel);\n'
+         '}'),
     ):
         require(old_s in bt_probe_cpp, f'BluetoothProbe.cpp missing pattern: {old_s[:60]}')
         bt_probe_cpp = bt_probe_cpp.replace(old_s, new_s, 1)

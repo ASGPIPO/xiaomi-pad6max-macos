@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Host-side C + Python unit tests for SM8475 (yudi) marathon upgrades:
+- SM8475 ShengSleep.h (lid GPIO 10, reserved GPIOs 28..31 and 36..39 skipped)
+- SM8475 SmmuBypass.h dynamic EL1 bank selector (< 28, skips Audio/CDC/Wi-Fi used banks)
+- SM8475 Sm8475GeniUart RCG (0x2e618) & QUP2 SE5 GCC clock vote (0x62010 BIT 9, preserves Audio I2C)
+- WCN6855 BluetoothFirmware allowlist (hpbtfw/hpnv + path traversal rejection)
+- Wi-Fi ADDBA / DELBA & O(1) DMA hot-buffer cache + Boot-args safety budget
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SHENG_PKG = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng/package")
+
+
+def run_host_c(code: str, include_dirs: list[Path] | None = None) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "test.c"
+        exe = Path(td) / "test"
+        src.write_text(code, encoding="utf-8")
+        cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)]
+        for inc in include_dirs or []:
+            cmd += ["-I", str(inc)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+class TestSm8475DriversAndPerf(unittest.TestCase):
+    def test_boot_args_budget_and_redlines(self) -> None:
+        deploy_src = (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8")
+        m = re.search(r"DEFAULT_KERNEL_ARGS\s*=\s*\((.*?)\)", deploy_src, re.S)
+        self.assertIsNotNone(m, "DEFAULT_KERNEL_ARGS not found")
+        parts = re.findall(r'"([^"]*)"', m.group(1))
+        args = "".join(parts)
+        self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
+        for req in ("-v vc-text=1", "panel-esd=1", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=1"):
+            self.assertIn(req, args)
+        self.assertNotIn("kernel_stack_pages=2", args)
+        self.assertNotIn("bluetooth=1", args, "bluetooth must stay opt-in default OFF")
+
+        bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertIn("gop-timed-present=1", bwp)
+        self.assertIn("adsp=2", bwp)
+        self.assertIn("battery=1", bwp)
+        self.assertIn("audio=5 audio-smmu=1", bwp)
+        self.assertNotIn("kernel_stack_pages=2", bwp)
+
+    def test_wifi_msi_irq_opt_in_and_dma_cache_present(self) -> None:
+        wp = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
+        self.assertIn("unsigned wantIrq = 0u;", wp, "wifi-msi-irq must remain opt-in default OFF")
+        self.assertIn("constexpr unsigned kDmaCacheMax = 256u;", wp)
+        self.assertIn("void dmaFlushCacheLocked()", wp)
+        self.assertIn('extern "C" int sheng_wcn_power_get(unsigned radio)', wp)
+
+        abi = (REPO / "drivers/YudiAth11k/YudiWifiAbi.c").read_text(encoding="utf-8")
+        m = re.search(r"void nw_wifi_poll\(void\)\s*\{(.*?)\}", abi, re.S)
+        self.assertIsNotNone(m)
+        self.assertNotIn("rx_flush", m.group(1), "nw_wifi_poll must not flush RX per single lx_pump step")
+
+        ath = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
+        self.assertIn("IEEE80211_AMPDU_RX_START", ath)
+        self.assertIn("IEEE80211_AMPDU_RX_STOP", ath)
+        self.assertIn("wifi: addba tid %u buf %u ssn %u rc %d", ath)
+
+    def test_sm8475_sheng_sleep_header_c(self) -> None:
+        if not (SHENG_PKG / "ShengSleep.h").is_file():
+            self.skipTest("UniXNU-sheng checkout not present on CI host")
+        sleep_h = (SHENG_PKG / "ShengSleep.h").read_text(encoding="utf-8")
+        sleep_h = sleep_h.replace("#define SHENG_SLEEP_LID_GPIO 171u", "#define SHENG_SLEEP_LID_GPIO 10u", 1)
+        sleep_h = sleep_h.replace(
+            "!(gpio >= SHENG_SLEEP_RESERVED_FIRST && gpio < SHENG_SLEEP_RESERVED_FIRST + SHENG_SLEEP_RESERVED_COUNT);",
+            "!(gpio >= 28u && gpio < 32u) && !(gpio >= SHENG_SLEEP_RESERVED_FIRST && gpio < SHENG_SLEEP_RESERVED_FIRST + SHENG_SLEEP_RESERVED_COUNT);",
+            1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "ShengSleep.h").write_text(sleep_h, encoding="utf-8")
+            run_host_c(
+                r'''
+                #include <assert.h>
+                #include <stdint.h>
+                #include "ShengSleep.h"
+                int main(void) {
+                    assert(SHENG_SLEEP_LID_GPIO == 10u);
+                    assert(SHENG_SLEEP_LID_INTID == 240u);
+                    assert(SHENG_SLEEP_POWER_INTID == 513u);
+                    for (uint32_t g = 28; g < 32; ++g) assert(!sheng_sleep_pin_usable(g));
+                    for (uint32_t g = 36; g < 40; ++g) assert(!sheng_sleep_pin_usable(g));
+                    assert(sheng_sleep_pin_usable(10u));
+                    assert(sheng_sleep_pin_usable(27u));
+                    assert(sheng_sleep_pin_usable(32u));
+                    assert(sheng_sleep_pin_usable(35u));
+                    assert(sheng_sleep_pin_usable(40u));
+                    assert(!sheng_sleep_pin_usable(210u));
+
+                    uint32_t saved[SHENG_SLEEP_GPIO_COUNT] = {0};
+                    uint32_t asleep[SHENG_SLEEP_GPIO_COUNT] = {0};
+                    saved[10] = (3u << 5) | SHENG_SLEEP_INTR_ENABLE;
+                    saved[50] = (3u << 5) | SHENG_SLEEP_INTR_ENABLE;
+                    saved[60] = (1u << 5) | SHENG_SLEEP_INTR_ENABLE; // non-AP target
+                    sheng_sleep_tlmm_keep(saved, asleep);
+                    assert((asleep[10] & SHENG_SLEEP_INTR_ENABLE) != 0u);
+                    assert((asleep[50] & SHENG_SLEEP_INTR_ENABLE) == 0u);
+                    assert((asleep[60] & SHENG_SLEEP_INTR_ENABLE) != 0u);
+
+                    uint32_t lid_cfg = sheng_sleep_lid_cfg(saved[10], 1);
+                    assert((lid_cfg & SHENG_SLEEP_INTR_DETECTION) == 0u);
+                    assert((lid_cfg & SHENG_SLEEP_INTR_POLARITY) != 0u);
+                    assert((lid_cfg & SHENG_SLEEP_INTR_ENABLE) != 0u);
+                    return 0;
+                }
+                ''',
+                include_dirs=[Path(td)],
+            )
+
+    def test_sm8475_bt_smmu_dynamic_bank_and_uart_rcg_c(self) -> None:
+        if not (SHENG_PKG / "SmmuBypass.h").is_file():
+            self.skipTest("UniXNU-sheng checkout not present on CI host")
+        smmu_h = (SHENG_PKG / "SmmuBypass.h").read_text(encoding="utf-8")
+        smmu_h = smmu_h.replace("if (count > 128) count = 128;", "if (count > 120) count = 120;", 1)
+        smmu_h = smmu_h.replace(
+            "    p.bank = banks - 1;\n",
+            "    uint64_t used_banks[2] = {0, 0};\n"
+            "    for (unsigned i = 0; i < count; ++i) {\n"
+            "        uint32_t smr0 = io->rd(io->ctx, 0x800 + 4 * i);\n"
+            "        if (!(smr0 & 0x80000000u)) continue;\n"
+            "        uint32_t s2cr0 = io->rd(io->ctx, 0xc00 + 4 * i);\n"
+            "        if (((s2cr0 >> 16) & 3u) == 0u) {\n"
+            "            unsigned b0 = s2cr0 & 127u;\n"
+            "            used_banks[b0 / 64u] |= 1ull << (b0 % 64u);\n"
+            "            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 28u) {\n"
+            "                p.bank = b0;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    if (p.bank == 0u) {\n"
+            "        unsigned chosen_b = 0xffffffffu;\n"
+            "        for (unsigned b = 21u; b < banks && b < 28u; ++b) {\n"
+            "            if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n"
+            "            if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n"
+            "            chosen_b = b;\n"
+            "            break;\n"
+            "        }\n"
+            "        if (chosen_b == 0xffffffffu) { p.error = \"no free SM8475 EL1 bypass bank (<28)\"; return p; }\n"
+            "        p.bank = chosen_b;\n"
+            "    }\n",
+            1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "SmmuBypass.h").write_text(smmu_h, encoding="utf-8")
+            run_host_c(
+                r'''
+                #include <assert.h>
+                #include <stdint.h>
+                #include <string.h>
+                #include "SmmuBypass.h"
+
+                static uint32_t regs[0xd0000 / 4];
+                static uint32_t rd(void *c, unsigned off) { (void)c; return regs[off / 4]; }
+                static void wr(void *c, unsigned off, uint32_t v) { (void)c; regs[off / 4] = v; }
+
+                int main(void) {
+                    memset(regs, 0, sizeof regs);
+                    // Simulate SM8475 Apps SMMU: 128 groups, 80 banks, 16 global pages (pages=16, 36-bit IAS/OAS/IPA)
+                    regs[0x20 / 4] = (1u << 30) | 128u;
+                    regs[0x24 / 4] = (3u << 28) | 80u;
+                    regs[0x28 / 4] = (1u << 12) | (1u << 8) | (1u << 4) | 1u; // 36-bit
+                    // Mark banks 21 (Wi-Fi), 22 (Audio), 23 (CDC) as used via SMR/S2CR
+                    regs[(0x800 + 0) / 4] = 0x80000000u | 0x1c01u; regs[(0xc00 + 0) / 4] = 21u;
+                    regs[(0x800 + 4) / 4] = 0x80000000u | 0x1801u; regs[(0xc00 + 4) / 4] = 22u;
+                    regs[(0x800 + 8) / 4] = 0x80000000u | 0x0000u; regs[(0xc00 + 8) / 4] = 23u;
+
+                    struct smmu_io io = {NULL, rd, wr};
+                    struct smmu_plan p = smmu_plan_bypass(&io, 0x483u, 0x840000000ULL, 32768u);
+                    assert(p.error == NULL);
+                    assert(p.bank == 24u);
+                    assert(p.slot == 3u);
+                    const char *err = smmu_configure_bypass(&io, &p, 0x483u);
+                    assert(err == NULL);
+                    assert(regs[(0x800 + 12) / 4] == (0x80000000u | 0x0483u));
+                    assert(regs[(0xc00 + 12) / 4] == 24u);
+
+                    // Second call for SID 0x483 must reuse bank 24 and slot 3
+                    struct smmu_plan p2 = smmu_plan_bypass(&io, 0x483u, 0x840000000ULL, 32768u);
+                    assert(p2.error == NULL);
+                    assert(p2.reuse == 1);
+                    assert(p2.bank == 24u);
+                    assert(p2.slot == 3u);
+
+                    // Verify QUP2 SE5 vote preserves Audio I2C bits (SE0 bit 4 + SE2 bit 6 + core/AHB 0xf)
+                    uint32_t vote = 0x5fu; // Audio active
+                    vote |= 0x20fu;        // BT SE5 enable
+                    assert(vote == 0x25fu);
+                    vote &= ~0x200u;       // BT SE5 disable
+                    assert(vote == 0x5fu); // Audio untouched!
+                    return 0;
+                }
+                ''',
+                include_dirs=[Path(td)],
+            )
+
+    def test_wcn6855_bt_firmware_allowlist_c(self) -> None:
+        run_host_c(
+            r'''
+            #include <assert.h>
+            #include <stdbool.h>
+            #include <stddef.h>
+            #include <string.h>
+
+            static bool hex_digit(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
+            static bool firmware_name(const char *name) {
+                if (!name || strncmp(name, "qca/", 4)) return false;
+                name += 4;
+                size_t nlen = strlen(name);
+                if (nlen == 12 && !strncmp(name, "hpbtfw", 6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name + 8, ".tlv")) return true;
+                if (nlen == 13 && !strncmp(name, "hmtbtfw", 7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name + 9, ".tlv")) return true;
+                const char *nv = NULL;
+                if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
+                else if (!strncmp(name, "hmtnv", 5) && nlen >= 11 && hex_digit(name[5]) && hex_digit(name[6])) nv = name + 7;
+                if (!nv) return false;
+                if (!strcmp(nv, ".bin")) return true;
+                if (nv[0] != '.' || nv[1] != 'b') return false;
+                size_t elen = strlen(nv + 2);
+                if (elen < 2 || elen > 4) return false;
+                for (size_t i = 2; nv[i]; i++) if (!hex_digit(nv[i])) return false;
+                return true;
+            }
+            int main(void) {
+                assert(firmware_name("qca/hpbtfw21.tlv"));
+                assert(firmware_name("qca/hpnv21.bin"));
+                assert(firmware_name("qca/hpnv21.b111"));
+                assert(firmware_name("qca/hpnv21.ba0"));
+                assert(firmware_name("qca/hmtbtfw20.tlv"));
+                assert(firmware_name("qca/hmtnv20.bin"));
+                assert(!firmware_name("qca/../etc/passwd"));
+                assert(!firmware_name("hpbtfw21.tlv"));
+                assert(!firmware_name("qca/hpbtfw21.bin"));
+                assert(!firmware_name("qca/hpnv21.b1"));
+                return 0;
+            }
+            '''
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

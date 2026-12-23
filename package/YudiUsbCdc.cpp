@@ -92,6 +92,7 @@ extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_boot_state[12] __attribute__((weak_import));
+int yudi_bt_launch(unsigned logLevel) __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
 }
 
@@ -1054,6 +1055,16 @@ static void handleConsoleCmd(const char *cmd) {
             }
         } else {
             conPrint("batt: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "bt start", 8)) {
+        int32_t lvl = 2;
+        if (cmd[8] == ' ') (void)parseIntList(cmd + 9, &lvl, 1);
+        if (yudi_bt_launch) {
+            const int rc = yudi_bt_launch(lvl > 0 ? static_cast<unsigned>(lvl) : 0u);
+            snprintf(buf, sizeof(buf), "bt_launch log=%d rc=%d\r\n", lvl, rc);
+            conPrint(buf);
+        } else {
+            conPrint("bt start: unavailable\r\n");
         }
     } else if (!strcmp(cmd, "bt")) {
         if (&native_bluetooth_stats) {
