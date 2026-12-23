@@ -120,6 +120,12 @@ def main() -> int:
         help="Override model/sub-product-type/fdr-product-type (e.g. Mac14,7 for non-notched MacBook Pro)",
     )
     ap.add_argument(
+        "--soc-name",
+        type=str,
+        default=None,
+        help="Set /product/product-soc-name (e.g. 'Snapdragon 8+ Gen 1') for About This Mac and machdep.cpu.brand_string",
+    )
+    ap.add_argument(
         "--verify-roundtrip",
         action="store_true",
         help="Verify lossless parse -> serialize byte identity before patching",
@@ -150,6 +156,13 @@ def main() -> int:
             product.set_property("sub-product-type", raw_model)
             product.set_property("fdr-product-type", raw_model)
         print(f"Overrode model/sub-product-type/fdr-product-type -> {args.model}")
+
+    if args.soc_name:
+        product = root.find("/product")
+        if product is None:
+            raise SystemExit("ERROR: /product node not found in ADT")
+        product.set_property("product-soc-name", args.soc_name.encode("ascii") + b"\x00")
+        print(f"Set /product/product-soc-name -> {args.soc_name}")
 
     if args.output is not None:
         out_bytes = serialize_adt(root)

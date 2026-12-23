@@ -79,31 +79,36 @@ jobs:
               echo "ALL_PROXY=$ALL_P" >> "$GITHUB_ENV"
             fi
           else
-            echo "No system proxy detected. Testing direct github.com connectivity..."
-            if curl -sf --max-time 8 -I https://github.com >/dev/null 2>&1; then
-              echo "Direct github.com OK!"
+            echo "No system proxy detected. Testing github.com + release-assets download speed..."
+            # Always test an actual GitHub Release redirect/asset (not just HEAD github.com, which can false-pass in CN)
+            TEST_ASSET="https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+            if curl -fsSL --connect-timeout 6 --max-time 10 "$TEST_ASSET" -o /tmp/test-ninja.zip 2>/dev/null && [ -s /tmp/test-ninja.zip ]; then
+              echo "Direct GitHub release-assets download OK!"
+              rm -f /tmp/test-ninja.zip
               echo "GH_MIRROR=" >> "$GITHUB_ENV"
               git config --global --unset-all url.https://gh-proxy.org/https://github.com/.insteadOf 2>/dev/null || true
             else
-              echo "Direct github.com timed out; probing fast GitHub mirrors (no proxy needed)..."
+              rm -f /tmp/test-ninja.zip
+              echo "Direct GitHub release-assets slow/blocked; probing fast GitHub mirrors..."
               FOUND_MIRROR=""
               for m in \
                 "https://gh-proxy.org/" \
                 "https://ghfast.top/" \
                 "https://hk.gh-proxy.com/" \
-                "https://ghproxy.net/" \
-                "https://mirror.ghproxy.com/"; do
-                if curl -sf --max-time 8 -I "${m}https://github.com/torvalds/linux/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+                "https://v6.gh-proxy.org/" \
+                "https://ghproxy.net/"; do
+                if curl -fsSL --connect-timeout 6 --max-time 12 "${m}${TEST_ASSET}" -o /tmp/test-ninja.zip 2>/dev/null && [ -s /tmp/test-ninja.zip ]; then
                   FOUND_MIRROR="$m"
-                  echo "Verified fast GitHub mirror: $FOUND_MIRROR"
+                  rm -f /tmp/test-ninja.zip
+                  echo "Verified fast GitHub mirror (asset download OK): $FOUND_MIRROR"
                   break
                 fi
+                rm -f /tmp/test-ninja.zip
               done
               if [ -n "$FOUND_MIRROR" ]; then
                 echo "GH_MIRROR=$FOUND_MIRROR" >> "$GITHUB_ENV"
                 export GH_MIRROR="$FOUND_MIRROR"
-                # Rewrite all git clones/submodules/unixnu-fetch transparently through verified mirror
-                git config --global --remove-section "url.${FOUND_MIRROR}https://github.com/" 2>/dev/null || true
+                git config --global --unset-all "url.${FOUND_MIRROR}https://github.com/.insteadOf" 2>/dev/null || true
                 git config --global "url.${FOUND_MIRROR}https://github.com/.insteadOf" "https://github.com/"
               else
                 echo "WARN: No mirror responded; proceeding direct"
@@ -111,6 +116,28 @@ jobs:
               fi
             fi
           fi
+
+          # Helper for resilient downloads with speed-limit failover across mirrors
+          dl_gh() {
+            local url="$1" out="$2"
+            local candidates=()
+            [ -n "${GH_MIRROR:-}" ] && candidates+=("${GH_MIRROR}${url}")
+            candidates+=(
+              "https://gh-proxy.org/${url}"
+              "https://ghfast.top/${url}"
+              "https://hk.gh-proxy.com/${url}"
+              "${url}"
+            )
+            for u in "${candidates[@]}"; do
+              echo "  GET $u"
+              if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 40000 "$u" -o "$out"; then
+                return 0
+              fi
+              rm -f "$out"
+            done
+            echo "ERROR: all download mirrors failed for $url" >&2
+            return 1
+          }
 
           # Auto-detect Xcode
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
@@ -170,7 +197,7 @@ jobs:
                   break
           PY
           )
-                curl -fsSL "${GH_MIRROR:-}${PY_URL}" -o /tmp/py312.tar.gz
+                dl_gh "$PY_URL" /tmp/py312.tar.gz
                 rm -rf "$TOOLS/python"
                 tar -xzf /tmp/py312.tar.gz -C "$TOOLS"
                 rm -f /tmp/py312.tar.gz
@@ -183,7 +210,7 @@ jobs:
             if ! command -v cmake >/dev/null 2>&1; then
               if [ ! -x "$TOOLS/cmake/CMake.app/Contents/bin/cmake" ]; then
                 echo "Installing CMake 3.31.6..."
-                curl -fsSL "${GH_MIRROR:-}https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" -o /tmp/cmake.tar.gz
+                dl_gh "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" /tmp/cmake.tar.gz
                 rm -rf "$TOOLS/cmake" && mkdir -p "$TOOLS/cmake"
                 tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C "$TOOLS/cmake"
                 rm -f /tmp/cmake.tar.gz
@@ -194,7 +221,7 @@ jobs:
             # 3. Ninja (official macOS binary)
             if ! command -v ninja >/dev/null 2>&1; then
               echo "Installing Ninja 1.12.1..."
-              curl -fsSL "${GH_MIRROR:-}https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" -o /tmp/ninja.zip
+              dl_gh "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" /tmp/ninja.zip
               unzip -qo /tmp/ninja.zip -d "$TOOLS/bin"
               chmod +x "$TOOLS/bin/ninja"
               rm -f /tmp/ninja.zip
@@ -219,8 +246,7 @@ jobs:
           raise SystemExit("No LLVM macOS-ARM64 release asset found")
           PY
           )
-              echo "Downloading ${GH_MIRROR:-}$LLVM_URL"
-              curl -fsSL "${GH_MIRROR:-}$LLVM_URL" -o /tmp/llvm.tar.xz
+              dl_gh "$LLVM_URL" /tmp/llvm.tar.xz
               rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
               tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
               rm -f /tmp/llvm.tar.xz

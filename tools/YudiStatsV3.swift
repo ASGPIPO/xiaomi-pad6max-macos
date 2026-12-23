@@ -3,55 +3,67 @@ import AppKit
 import Darwin
 import IOKit.ps
 
-// MARK: - Live Telemetry Model
+// MARK: - Live Telemetry Model (v3.2: ultra-low idle CPU via lazy popover publishing)
 
 final class SystemStatsModel: ObservableObject {
-    @Published var cpuPercent: Double = 0
-    @Published var cpuUser: Double = 0
-    @Published var cpuSys: Double = 0
-    @Published var cpuHistory: [Double] = Array(repeating: 0, count: 40)
-    @Published var loadAvg: String = "0.00 / 0.00 / 0.00"
+    var cpuPercent: Double = 0
+    var cpuUser: Double = 0
+    var cpuSys: Double = 0
+    var cpuHistory: [Double] = Array(repeating: 0, count: 40)
+    var loadAvg: String = "0.00 / 0.00 / 0.00"
 
-    @Published var memPercent: Double = 0
-    @Published var memUsedGB: Double = 0
-    @Published var memTotalGB: Double = 12.0
-    @Published var memAppGB: Double = 0
-    @Published var memWiredGB: Double = 0
-    @Published var memCompressedGB: Double = 0
-    @Published var memSwapGB: Double = 0
+    var memPercent: Double = 0
+    var memUsedGB: Double = 0
+    var memTotalGB: Double = 12.0
+    var memAppGB: Double = 0
+    var memWiredGB: Double = 0
+    var memCompressedGB: Double = 0
+    var memSwapGB: Double = 0
 
-    @Published var netDownKB: Double = 0
-    @Published var netUpKB: Double = 0
-    @Published var netTotalInGB: Double = 0
-    @Published var netTotalOutMB: Double = 0
-    @Published var netHistory: [Double] = Array(repeating: 0, count: 40)
-    @Published var netIP: String = "--"
-    @Published var netPacketsIn: UInt64 = 0
-    @Published var netPacketsOut: UInt64 = 0
-    @Published var netErrors: UInt64 = 0
+    var netDownKB: Double = 0
+    var netUpKB: Double = 0
+    var netTotalInGB: Double = 0
+    var netTotalOutMB: Double = 0
+    var netHistory: [Double] = Array(repeating: 0, count: 40)
+    var netIP: String = "--"
+    var netPacketsIn: UInt64 = 0
+    var netPacketsOut: UInt64 = 0
+    var netErrors: UInt64 = 0
 
-    @Published var battPercent: Int = 100
-    @Published var battExternal: Bool = false
-    @Published var battCharging: Bool = false
-    @Published var battWatts: Double = 0
-    @Published var battVolts: Double = 0
-    @Published var battAmps: Double = 0
-    @Published var battTempC: Double = 0
-    @Published var battCycles: Int = 0
-    @Published var battHealth: Int = 100
+    var battPercent: Int = 100
+    var battExternal: Bool = false
+    var battCharging: Bool = false
+    var battWatts: Double = 0
+    var battVolts: Double = 0
+    var battAmps: Double = 0
+    var battTempC: Double = 0
+    var battCycles: Int = 0
+    var battHealth: Int = 100
 
-    @Published var diskUsedGB: Double = 0
-    @Published var diskTotalGB: Double = 0
-    @Published var diskPercent: Int = 0
-    @Published var uptimeText: String = "--"
-    @Published var kernelRelease: String = "25.5.0"
+    var diskUsedGB: Double = 0
+    var diskTotalGB: Double = 0
+    var diskPercent: Int = 0
+    var uptimeText: String = "--"
+    var kernelRelease: String = "25.5.0"
+    var cpuBrand: String = "Snapdragon 8+ Gen 1 · 8 核"
 
-    @Published var autoRotate: Bool = false
-    @Published var displayAngle: Int = 0
-    @Published var keepAwake: Bool = false
-    @Published var mouseNaturalScroll: Bool = true
-    @Published var trackpadNaturalScroll: Bool = true
-    @Published var showDetails: Bool = true
+    var autoRotate: Bool = false
+    var displayAngle: Int = 0
+    var keepAwake: Bool = false
+    var mouseNaturalScroll: Bool = true
+    var trackpadNaturalScroll: Bool = true
+    var showDetails: Bool = true
+
+    var isPopoverVisible: Bool = false {
+        didSet {
+            if isPopoverVisible != oldValue {
+                rescheduleTimer()
+                if isPopoverVisible {
+                    refresh(forceFull: true)
+                }
+            }
+        }
+    }
 
     private var prevUser: UInt64 = 0
     private var prevSys: UInt64 = 0
@@ -61,7 +73,11 @@ final class SystemStatsModel: ObservableObject {
 
     private var prevInBytes: UInt64 = 0
     private var prevOutBytes: UInt64 = 0
+    private var prevNetTime: CFAbsoluteTime = 0
     private var hasPrevNet = false
+    private var lastDiskTime: CFAbsoluteTime = 0
+    private var lastBattTime: CFAbsoluteTime = 0
+    private var lastMenuBarTitle: String = ""
 
     private var caffeinateProc: Process?
     private var timer: Timer?
@@ -79,20 +95,39 @@ final class SystemStatsModel: ObservableObject {
             }
             self.kernelRelease = rel
         }
+        var brandBuf = [CChar](repeating: 0, count: 128)
+        var brandSz = brandBuf.count
+        if sysctlbyname("machdep.cpu.brand_string", &brandBuf, &brandSz, nil, 0) == 0 {
+            let b = String(cString: brandBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !b.isEmpty && b != "ARM processor" {
+                self.cpuBrand = "\(b) · 8 核"
+            }
+        }
         self.memTotalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
         self.autoRotate = FileManager.default.fileExists(atPath: rotateFlagPath)
         let scrollDef = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.swipescrolldirection"] as? Bool ?? true
         self.mouseNaturalScroll = scrollDef
         self.trackpadNaturalScroll = scrollDef
 
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
+        refresh(forceFull: true)
+        rescheduleTimer()
     }
 
     deinit {
+        timer?.invalidate()
         caffeinateProc?.terminate()
+    }
+
+    private func rescheduleTimer() {
+        timer?.invalidate()
+        // 3.0s low-power polling when popover is closed, 1.5s live refresh when open
+        let interval: TimeInterval = isPopoverVisible ? 1.5 : 3.0
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refresh(forceFull: false)
+        }
+        t.tolerance = isPopoverVisible ? 0.2 : 0.6
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private static var mpLoaded = false
@@ -141,6 +176,12 @@ final class SystemStatsModel: ObservableObject {
                 imp(d, setOriSel, Int32(angle))
                 self.displayAngle = angle
                 self.autoRotate = (angle != 0)
+                if angle != 0 {
+                    FileManager.default.createFile(atPath: rotateFlagPath, contents: Data("\(angle)\n".utf8))
+                } else {
+                    try? FileManager.default.removeItem(atPath: rotateFlagPath)
+                }
+                notifyUI()
                 break
             }
         }
@@ -150,11 +191,6 @@ final class SystemStatsModel: ObservableObject {
         let cur = readDisplayAngle()
         let next = (cur == 0 || cur == 180) ? 90 : 0
         setDisplayAngle(next)
-        if next != 0 {
-            FileManager.default.createFile(atPath: rotateFlagPath, contents: Data("\(next)\n".utf8))
-        } else {
-            try? FileManager.default.removeItem(atPath: rotateFlagPath)
-        }
     }
 
     func toggleKeepAwake() {
@@ -169,6 +205,7 @@ final class SystemStatsModel: ObservableObject {
             caffeinateProc?.terminate()
             caffeinateProc = nil
         }
+        notifyUI()
     }
 
     func toggleMouseScroll() {
@@ -177,6 +214,7 @@ final class SystemStatsModel: ObservableObject {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         p.arguments = ["write", "-g", "com.apple.swipescrolldirection", "-bool", mouseNaturalScroll ? "true" : "false"]
         try? p.run()
+        notifyUI()
     }
 
     func toggleTrackpadScroll() {
@@ -185,23 +223,55 @@ final class SystemStatsModel: ObservableObject {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         p.arguments = ["write", "com.apple.AppleMultitouchTrackpad", "TrackpadMomentumScroll", "-bool", trackpadNaturalScroll ? "true" : "false"]
         try? p.run()
+        notifyUI()
     }
 
-    func refresh() {
-        sampleCPU()
+    func toggleDetails() {
+        showDetails.toggle()
+        notifyUI()
+    }
+
+    private func notifyUI() {
+        if isPopoverVisible {
+            objectWillChange.send()
+        }
+    }
+
+    func refresh(forceFull: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        sampleCPU(recordHistory: isPopoverVisible || forceFull)
         sampleMemory()
-        sampleNetwork()
-        sampleDisk()
-        sampleUptime()
-        sampleBattery()
+        sampleNetwork(now: now, recordHistory: isPopoverVisible || forceFull)
+
+        if forceFull || (now - lastDiskTime) >= 30.0 {
+            sampleDisk()
+            lastDiskTime = now
+        }
+        if isPopoverVisible || forceFull {
+            sampleUptime()
+            if forceFull || (now - lastBattTime) >= 6.0 {
+                sampleBattery()
+                lastBattTime = now
+            }
+            displayAngle = readDisplayAngle()
+            autoRotate = (displayAngle != 0)
+        }
 
         let downStr = netDownKB >= 1024 ? String(format: "%.1fM", netDownKB / 1024.0) : String(format: "%.0fK", netDownKB)
         let upStr = netUpKB >= 1024 ? String(format: "%.1fM", netUpKB / 1024.0) : String(format: "%.0fK", netUpKB)
         let title = String(format: "CPU %d%%  RAM %d%%  SSD %d%%  ↓%@ ↑%@", Int(cpuPercent.rounded()), Int(memPercent.rounded()), diskPercent, downStr, upStr)
-        onStatusBarUpdate?(title)
+        if title != lastMenuBarTitle {
+            lastMenuBarTitle = title
+            onStatusBarUpdate?(title)
+        }
+
+        // Single batched SwiftUI update ONLY when the popover is actually visible!
+        if isPopoverVisible {
+            objectWillChange.send()
+        }
     }
 
-    private func sampleCPU() {
+    private func sampleCPU(recordHistory: Bool) {
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
         var info = host_cpu_load_info()
         let kr = withUnsafeMutablePointer(to: &info) {
@@ -224,16 +294,20 @@ final class SystemStatsModel: ObservableObject {
                     cpuUser = Double(du + dn) * 100.0 / Double(tot)
                     cpuSys = Double(ds) * 100.0 / Double(tot)
                     cpuPercent = min(100.0, cpuUser + cpuSys)
-                    cpuHistory.removeFirst()
-                    cpuHistory.append(cpuPercent)
+                    if recordHistory {
+                        cpuHistory.removeFirst()
+                        cpuHistory.append(cpuPercent)
+                    }
                 }
             }
             prevUser = u; prevSys = s; prevIdle = i; prevNice = n
             hasPrevCPU = true
         }
-        var loads = [Double](repeating: 0, count: 3)
-        if getloadavg(&loads, 3) == 3 {
-            loadAvg = String(format: "%.2f / %.2f / %.2f", loads[0], loads[1], loads[2])
+        if recordHistory {
+            var loads = [Double](repeating: 0, count: 3)
+            if getloadavg(&loads, 3) == 3 {
+                loadAvg = String(format: "%.2f / %.2f / %.2f", loads[0], loads[1], loads[2])
+            }
         }
     }
 
@@ -260,14 +334,16 @@ final class SystemStatsModel: ObservableObject {
             memUsedGB = used / 1_073_741_824.0
             memPercent = min(100.0, (memUsedGB / max(1.0, memTotalGB)) * 100.0)
         }
-        var swap = xsw_usage()
-        var sz = MemoryLayout<xsw_usage>.size
-        if sysctlbyname("vm.swapusage", &swap, &sz, nil, 0) == 0 {
-            memSwapGB = Double(swap.xsu_used) / 1_073_741_824.0
+        if isPopoverVisible {
+            var swap = xsw_usage()
+            var sz = MemoryLayout<xsw_usage>.size
+            if sysctlbyname("vm.swapusage", &swap, &sz, nil, 0) == 0 {
+                memSwapGB = Double(swap.xsu_used) / 1_073_741_824.0
+            }
         }
     }
 
-    private func sampleNetwork() {
+    private func sampleNetwork(now: CFAbsoluteTime, recordHistory: Bool) {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return }
         defer { freeifaddrs(ifaddr) }
@@ -278,8 +354,7 @@ final class SystemStatsModel: ObservableObject {
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
-            let name = String(cString: cur.pointee.ifa_name)
-            if name == "en0", let addr = cur.pointee.ifa_addr {
+            if let namePtr = cur.pointee.ifa_name, strcmp(namePtr, "en0") == 0, let addr = cur.pointee.ifa_addr {
                 let fam = addr.pointee.sa_family
                 if fam == UInt8(AF_LINK), let data = cur.pointee.ifa_data {
                     let ifd = data.assumingMemoryBound(to: if_data.self).pointee
@@ -288,7 +363,7 @@ final class SystemStatsModel: ObservableObject {
                     inP = UInt64(ifd.ifi_ipackets)
                     outP = UInt64(ifd.ifi_opackets)
                     errs = UInt64(ifd.ifi_ierrors) + UInt64(ifd.ifi_oerrors)
-                } else if fam == UInt8(AF_INET) {
+                } else if recordHistory && fam == UInt8(AF_INET) {
                     var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                         ipStr = String(cString: host)
@@ -298,23 +373,29 @@ final class SystemStatsModel: ObservableObject {
             ptr = cur.pointee.ifa_next
         }
 
-        netIP = ipStr
-        netTotalInGB = Double(inB) / 1_073_741_824.0
-        netTotalOutMB = Double(outB) / 1_048_576.0
-        netPacketsIn = inP
-        netPacketsOut = outP
-        netErrors = errs
+        if recordHistory {
+            netIP = ipStr
+            netTotalInGB = Double(inB) / 1_073_741_824.0
+            netTotalOutMB = Double(outB) / 1_048_576.0
+            netPacketsIn = inP
+            netPacketsOut = outP
+            netErrors = errs
+        }
 
         if hasPrevNet {
+            let dt = max(0.5, now - prevNetTime)
             let din = inB >= prevInBytes ? Double(inB - prevInBytes) : 0
             let dout = outB >= prevOutBytes ? Double(outB - prevOutBytes) : 0
-            netDownKB = din / 1.5 / 1024.0
-            netUpKB = dout / 1.5 / 1024.0
-            netHistory.removeFirst()
-            netHistory.append(netDownKB + netUpKB)
+            netDownKB = din / dt / 1024.0
+            netUpKB = dout / dt / 1024.0
+            if recordHistory {
+                netHistory.removeFirst()
+                netHistory.append(netDownKB + netUpKB)
+            }
         }
         prevInBytes = inB
         prevOutBytes = outB
+        prevNetTime = now
         hasPrevNet = true
     }
 
@@ -353,7 +434,6 @@ final class SystemStatsModel: ObservableObject {
         battExternal = (state == kIOPSACPowerValue as String)
         battCharging = desc[kIOPSIsChargingKey as String] as? Bool ?? false
 
-        // Read detailed voltage/current/temp from IORegistry AppleSmartBattery
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         if service != 0 {
             defer { IOObjectRelease(service) }
@@ -420,7 +500,7 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Text("Xiaomi Pad 6 Max 14")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("v3.0")
+                        Text("v3.2")
                             .font(.system(size: 10, weight: .medium))
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .background(Color.primary.opacity(0.08))
@@ -461,7 +541,7 @@ struct DashboardView: View {
                     Divider().opacity(0.4)
                     statRow("负载", model.loadAvg)
                     statRow("占比", String(format: "用户 %.0f%% · 系统 %.0f%%", model.cpuUser, model.cpuSys))
-                    statRow("架构", "SM8475 · 8 核")
+                    statRow("芯片", model.cpuBrand)
                 }
                 .padding(10)
                 .background(Color.primary.opacity(0.045))
@@ -558,7 +638,7 @@ struct DashboardView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.blue)
                     statRow("GPU", "Adreno 730v3 · NativeMetal V2")
-                    statRow("屏幕", "2880×1800 · 120 Hz")
+                    statRow("屏幕", "2880×1800 · 120 Hz (\(model.displayAngle)°)")
                     statRow("存储", String(format: "%.1f / %.0f GB (%d%%)", model.diskUsedGB, model.diskTotalGB, model.diskPercent))
                     statRow("运行", model.uptimeText)
                     statRow("系统", "XNU \(model.kernelRelease) · 26C5035r")
@@ -568,7 +648,7 @@ struct DashboardView: View {
                 .cornerRadius(12)
             }
 
-            Button(action: { withAnimation(.easeInOut(duration: 0.15)) { model.showDetails.toggle() } }) {
+            Button(action: { withAnimation(.easeInOut(duration: 0.15)) { model.toggleDetails() } }) {
                 HStack(spacing: 4) {
                     Image(systemName: model.showDetails ? "chevron.up" : "chevron.down")
                     Text(model.showDetails ? "收起详细参数" : "展开详细参数")
@@ -578,9 +658,15 @@ struct DashboardView: View {
             }
             .buttonStyle(.plain)
 
-            // Row 5: 4 Control Center style circular toggles
+            // Row 5: 4 Control Center style circular toggles (no reboot buttons)
             HStack(spacing: 14) {
                 quickToggle(icon: "rectangle.portrait.rotate", title: model.displayAngle == 0 ? "屏幕旋转" : "竖屏 \(model.displayAngle)°", active: model.autoRotate, action: model.toggleAutoRotate)
+                    .contextMenu {
+                        Button("横屏 0°") { model.setDisplayAngle(0) }
+                        Button("竖屏 90°") { model.setDisplayAngle(90) }
+                        Button("倒置 180°") { model.setDisplayAngle(180) }
+                        Button("竖屏 270°") { model.setDisplayAngle(270) }
+                    }
                 quickToggle(icon: "cup.and.saucer.fill", title: "保持唤醒", active: model.keepAwake, action: model.toggleKeepAwake)
                 quickToggle(icon: "computermouse", title: "鼠标反向", active: !model.mouseNaturalScroll, action: model.toggleMouseScroll)
                 quickToggle(icon: "hand.point.up.left", title: "触控板反向", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)
@@ -622,7 +708,7 @@ struct DashboardView: View {
 
 // MARK: - App Delegate (Menu Bar + NSPopover)
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private let model = SystemStatsModel()
@@ -640,6 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: DashboardView(model: model))
 
         model.onStatusBarUpdate = { [weak self] text in
@@ -647,7 +734,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusItem.button?.title = text
             }
         }
-        model.refresh()
+        model.refresh(forceFull: true)
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        model.isPopoverVisible = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        model.isPopoverVisible = false
     }
 
     @objc private func togglePopover(_ sender: Any?) {
