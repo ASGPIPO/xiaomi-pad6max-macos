@@ -122,6 +122,11 @@ jobs:
           mkdir -p yudi-device/configs yudi-device/scripts/policies/macos-27.3-26C5035r yudi-device/package yudi-device/patches/xnu-12377 yudi-device/drivers yudi-device/firmware/novatek
           cp -r UniXNU-sheng/package/* yudi-device/package/
           cp -r UniXNU-sheng/patches/xnu-12377/* yudi-device/patches/xnu-12377/
+          rm -f yudi-device/patches/xnu-12377/sheng-wifi-association-event.patch
+          if [ -f yudi-device/patches/xnu-12377/series ]; then
+            grep -v "sheng-wifi-association-event.patch" yudi-device/patches/xnu-12377/series > yudi-device/patches/xnu-12377/series.tmp
+            mv yudi-device/patches/xnu-12377/series.tmp yudi-device/patches/xnu-12377/series
+          fi
           cp -r UniXNU-sheng/drivers/ShengHidInput yudi-device/drivers/
           cp -r UniXNU-sheng/drivers/QcomDwc3 yudi-device/drivers/
           if [ -d yudi-port-lab/policies/macos-27.3-26C5035r ]; then cp -r yudi-port-lab/policies/macos-27.3-26C5035r/* yudi-device/scripts/policies/macos-27.3-26C5035r/ 2>/dev/null || true; fi
