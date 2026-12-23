@@ -483,14 +483,40 @@ jobs:
           cd "$WS_ROOT/UniXNU"
           python3 "$WS_ROOT/yudi-port-lab/scripts/patch_unixnu_sm8475.py" --unixnu "$WS_ROOT/UniXNU" --mode pre-fetch
           ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
-          # Fetch only kernel feeds (skip huge edk2/mu_basecore) and rotate git mirrors on transient RST/429
+
+          # Fast-seed apple-oss-distributions/xnu (ac9718fb1af6) from pre-bundled 20 MB OSS git bundle via CDN mirrors
+          XNU_DIR="out/feeds/xnu-3199e8bc"
+          XNU_SHA="ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+          if [ "$(git -C "$XNU_DIR" rev-parse HEAD 2>/dev/null || true)" != "$XNU_SHA" ]; then
+            echo "Fast-seeding $XNU_DIR from OSS xnu-12377.121.6.bundle..."
+            BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/xnu-12377.121.6.bundle"
+            rm -f /tmp/xnu.bundle
+            for m in "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/" ""; do
+              echo "  GET ${m}${BUNDLE_URL}"
+              if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 40000 "${m}${BUNDLE_URL}" -o /tmp/xnu.bundle; then
+                break
+              fi
+              rm -f /tmp/xnu.bundle
+            done
+            if [ -s /tmp/xnu.bundle ]; then
+              rm -rf "$XNU_DIR"
+              mkdir -p "$(dirname "$XNU_DIR")"
+              git clone /tmp/xnu.bundle "$XNU_DIR"
+              git -C "$XNU_DIR" remote set-url origin https://github.com/apple-oss-distributions/xnu.git
+              git -C "$XNU_DIR" checkout --detach "$XNU_SHA"
+              rm -f /tmp/xnu.bundle
+              echo "Seeded $XNU_DIR @ $(git -C "$XNU_DIR" rev-parse --short HEAD)"
+            fi
+          fi
+
+          # Fetch remaining small kernel feeds (skip huge edk2/mu_basecore) and rotate git mirrors on transient RST/429
           KERNEL_FEEDS="xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550"
           FETCH_OK=0
           for gp in \
-            "${GIT_MIRROR_PREFIX:-https://kkgithub.com/}" \
-            "https://kkgithub.com/" \
-            "https://ghfast.top/https://github.com/" \
+            "${GIT_MIRROR_PREFIX:-https://hk.gh-proxy.com/https://github.com/}" \
             "https://hk.gh-proxy.com/https://github.com/" \
+            "https://ghfast.top/https://github.com/" \
+            "https://kkgithub.com/" \
             "https://ghproxy.net/https://github.com/" \
             "https://github.com/"; do
             for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
