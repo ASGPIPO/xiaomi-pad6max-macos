@@ -287,75 +287,52 @@ if 'copyRotatedBgra(' not in nld_txt:
     require(anchor_helper in nld_txt, 'NativeLegacyDisplay.cpp missing convertHalfRows anchor')
     nld_txt = nld_txt.replace(anchor_helper, ROT_HELPER + anchor_helper, 1)
 
-    old_val = '''                reason=3;bool rectangles=true;
-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
-                for(unsigned offset: rectOffsets) {
-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
-                }
-                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
-                    reason=4;
-                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
-                    // which the request's rectangles already name as the whole display, is copied.
-                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
-                       nativeScanoutFormat(format,planes) &&
-                       memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
-                           native_legacy_surface_allocation(surface),memory->getLength())) {'''
-    new_val = '''                reason=3;
-                uint32_t r0[4]={}, r1[4]={};
-                memcpy(r0,bytes+kRequestRect0,sizeof(r0));
-                memcpy(r1,bytes+kRequestRect1,sizeof(r1));
-                const uint32_t opt0=word(kRequestOptions), opt1=word(kRequestOptions+4), opt2=word(kRequestOptions+8);
+    old_val = '''                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                if(width && height &&
+                   native_legacy_rect_in_bounds(srcRect,16384,16384) &&
+                   native_legacy_rect_in_bounds(dstRect,width,height) &&
+                   options && word(kRequestDims)==width && word(kRequestDims+4)==height) {'''
+    new_val = '''                const uint32_t opt0=word(kRequestOptions), opt1=word(kRequestOptions+4), opt2=word(kRequestOptions+8);
                 const uint32_t dimW=word(kRequestDims), dimH=word(kRequestDims+4);
-                const bool normRect=(r0[0]==0 && r0[1]==0 && r0[2]==width && r0[3]==height &&
-                                     r1[0]==0 && r1[1]==0 && r1[2]==width && r1[3]==height);
-                const bool swapRect=(r0[0]==0 && r0[1]==0 && r0[2]==height && r0[3]==width &&
-                                     r1[0]==0 && r1[1]==0 &&
-                                     ((r1[2]==width && r1[3]==height) || (r1[2]==height && r1[3]==width)));
+                const bool swapRect=(srcRect[0]==0 && srcRect[1]==0 && srcRect[2]==height && srcRect[3]==width);
                 const bool options=((opt0 & ~0x7u)==0 && opt1==0 && opt2==0);
+                const bool dstOk=native_legacy_rect_in_bounds(dstRect,width,height) ||
+                    (swapRect && dstRect[0]==0 && dstRect[1]==0 && dstRect[2]==height && dstRect[3]==width);
                 const bool dimsOk=(dimW==width && dimH==height) || (swapRect && dimW==height && dimH==width);
-                if(width && height && (normRect || swapRect) && options && dimsOk) {
-                    reason=4;
-                    const uint32_t reqW=swapRect?height:width, reqH=swapRect?width:height;
-                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-                    if(native_legacy_surface_width(surface)>=reqW && native_legacy_surface_height(surface)>=reqH &&
-                       nativeScanoutFormat(format,planes) &&
-                       memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(reqW,reqH,native_legacy_surface_stride(surface),
-                           native_legacy_surface_allocation(surface),memory->getLength())) {'''
+                if(width && height &&
+                   native_legacy_rect_in_bounds(srcRect,16384,16384) &&
+                   dstOk && options && dimsOk) {'''
     require(old_val in nld_txt, 'NativeLegacyDisplay.cpp missing validateSwap anchor')
     nld_txt = nld_txt.replace(old_val, new_val, 1)
 
-    old_xfer = '''        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
-           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+    old_xfer = '''        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !nativeScanoutFormat(format,planes) ||
+           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||
+           !native_legacy_rect_in_bounds(dstRect,width,height) ||
+           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }'''
-    new_xfer = '''        const auto *reqBytes=reinterpret_cast<const unsigned char *>(request);
-        uint32_t r0[4]={};memcpy(r0,reqBytes+kRequestRect0,sizeof(r0));
-        uint32_t rotOpt=0;memcpy(&rotOpt,reqBytes+kRequestOptions,4);rotOpt&=0x7u;
-        const bool swapped=(r0[2]==height && r0[3]==width);
-        const uint32_t reqW=swapped?height:width, reqH=swapped?width:height;
-        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(reqW,reqH,sourceStride,allocation,memory->getLength()) ||
-           native_legacy_surface_width(surface)<reqW || native_legacy_surface_height(surface)<reqH ||
-           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+    new_xfer = '''        uint32_t rotOpt=0;memcpy(&rotOpt,reinterpret_cast<const unsigned char *>(request)+kRequestOptions,4);rotOpt&=0x7u;
+        const bool swapped=(srcRect[0]==0 && srcRect[1]==0 && srcRect[2]==height && srcRect[3]==width);
+        const bool dstOk=native_legacy_rect_in_bounds(dstRect,width,height) ||
+            (swapped && dstRect[0]==0 && dstRect[1]==0 && dstRect[2]==height && dstRect[3]==width);
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !nativeScanoutFormat(format,planes) ||
+           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||
+           !dstOk ||
+           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
-        if(swapped || rotOpt!=0) {
+        if((swapped || rotOpt!=0) && !half) {
             static uint32_t lastRotLog=0xffffffffu;
             const uint32_t rotTag=(swapped?0x100u:0u)|rotOpt;
-            if(lastRotLog!=rotTag){lastRotLog=rotTag;IOLog("[YUDI-ROT] active swapped=%u rotOpt=%u surf=%ux%u\\n",swapped?1u:0u,rotOpt,native_legacy_surface_width(surface),native_legacy_surface_height(surface));}
+            if(lastRotLog!=rotTag){lastRotLog=rotTag;IOLog("[YUDI-ROT] active swapped=%u rotOpt=%u surf=%llux%llu\\n",swapped?1u:0u,rotOpt,(unsigned long long)surfW,(unsigned long long)surfH);}
             if(snapshotPin.deferFallbackKickIfActive())return;
             directToBoot();
             noteScanTaken(request,&scanBlank);
