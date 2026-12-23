@@ -47,6 +47,7 @@ final class SystemStatsModel: ObservableObject {
     @Published var kernelRelease: String = "25.5.0"
 
     @Published var autoRotate: Bool = false
+    @Published var displayAngle: Int = 0
     @Published var keepAwake: Bool = false
     @Published var mouseNaturalScroll: Bool = true
     @Published var trackpadNaturalScroll: Bool = true
@@ -94,10 +95,63 @@ final class SystemStatsModel: ObservableObject {
         caffeinateProc?.terminate()
     }
 
+    private static var mpLoaded = false
+
+    private func loadMonitorPanel() {
+        if !Self.mpLoaded {
+            _ = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
+            Self.mpLoaded = true
+        }
+    }
+
+    private func readDisplayAngle() -> Int {
+        loadMonitorPanel()
+        guard let mgrCls = NSClassFromString("MPDisplayMgr") as? NSObject.Type else { return 0 }
+        let mgr = mgrCls.init()
+        let displaysSel = NSSelectorFromString("displays")
+        guard mgr.responds(to: displaysSel),
+              let arr = mgr.perform(displaysSel)?.takeUnretainedValue() as? [NSObject] else { return 0 }
+        let canSel = NSSelectorFromString("canChangeOrientation")
+        let oriSel = NSSelectorFromString("orientation")
+        for d in arr {
+            if d.responds(to: canSel),
+               let can = d.value(forKey: "canChangeOrientation") as? Bool, can,
+               d.responds(to: oriSel),
+               let ori = d.value(forKey: "orientation") as? Int {
+                return ori
+            }
+        }
+        return 0
+    }
+
+    func setDisplayAngle(_ angle: Int) {
+        loadMonitorPanel()
+        guard let mgrCls = NSClassFromString("MPDisplayMgr") as? NSObject.Type else { return }
+        let mgr = mgrCls.init()
+        let displaysSel = NSSelectorFromString("displays")
+        guard mgr.responds(to: displaysSel),
+              let arr = mgr.perform(displaysSel)?.takeUnretainedValue() as? [NSObject] else { return }
+        let setOriSel = NSSelectorFromString("setOrientation:")
+        typealias SetOriIMP = @convention(c) (AnyObject, Selector, Int32) -> Void
+        for d in arr {
+            if let can = d.value(forKey: "canChangeOrientation") as? Bool, can,
+               d.responds(to: setOriSel),
+               let method = class_getInstanceMethod(type(of: d), setOriSel) {
+                let imp = unsafeBitCast(method_getImplementation(method), to: SetOriIMP.self)
+                imp(d, setOriSel, Int32(angle))
+                self.displayAngle = angle
+                self.autoRotate = (angle != 0)
+                break
+            }
+        }
+    }
+
     func toggleAutoRotate() {
-        autoRotate.toggle()
-        if autoRotate {
-            FileManager.default.createFile(atPath: rotateFlagPath, contents: Data("1\n".utf8))
+        let cur = readDisplayAngle()
+        let next = (cur == 0 || cur == 180) ? 90 : 0
+        setDisplayAngle(next)
+        if next != 0 {
+            FileManager.default.createFile(atPath: rotateFlagPath, contents: Data("\(next)\n".utf8))
         } else {
             try? FileManager.default.removeItem(atPath: rotateFlagPath)
         }
@@ -526,7 +580,7 @@ struct DashboardView: View {
 
             // Row 5: 4 Control Center style circular toggles
             HStack(spacing: 14) {
-                quickToggle(icon: "rectangle.portrait.rotate", title: "自动旋转", active: model.autoRotate, action: model.toggleAutoRotate)
+                quickToggle(icon: "rectangle.portrait.rotate", title: model.displayAngle == 0 ? "屏幕旋转" : "竖屏 \(model.displayAngle)°", active: model.autoRotate, action: model.toggleAutoRotate)
                 quickToggle(icon: "cup.and.saucer.fill", title: "保持唤醒", active: model.keepAwake, action: model.toggleKeepAwake)
                 quickToggle(icon: "computermouse", title: "鼠标反向", active: !model.mouseNaturalScroll, action: model.toggleMouseScroll)
                 quickToggle(icon: "hand.point.up.left", title: "触控板反向", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)

@@ -227,6 +227,7 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 # SM8475 (yudi): DPU 8.0 MDP range is 0xae01000+0x83000 (capep.dts 0xae00000+0x84000) and boot stride is 2880*4 = 0x2d00.
+# Also enable Stage-5 Wave 2 rotated-layer support (90/180/270 deg) via cache-tiled BGRA copy when WindowServer rotates.
 nld_src = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
 nld_txt = nld_src.read_text()
 if 'kBootStride=0x2fa0;' in nld_txt:
@@ -235,6 +236,146 @@ require('kBootStride=0x2d00;' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi 
 if 'IODeviceMemory::withRange(0xae01000,0x8f000);' in nld_txt:
     nld_txt = nld_txt.replace('IODeviceMemory::withRange(0xae01000,0x8f000);', 'IODeviceMemory::withRange(0xae01000,0x83000);', 1)
 require('IODeviceMemory::withRange(0xae01000,0x83000);' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi MDP range 0x83000')
+
+ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height,uint32_t rotOpt,bool swapped) {
+    const uint32_t srcW=swapped?height:width, srcH=swapped?width:height;
+    if(!width || !height || !srcW || !srcH || dstStride<uint64_t(width)*4 || srcStride<uint64_t(srcW)*4 ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(srcH-1)+uint64_t(srcW)*4>srcLength)return false;
+    const uint8_t *sBase=static_cast<const uint8_t *>(src);
+    volatile uint8_t *dBase=static_cast<volatile uint8_t *>(dst);
+    if(!swapped) {
+        const bool flipH=(rotOpt&1u)!=0, flipV=(rotOpt&2u)!=0;
+        for(uint32_t y=0;y<height;++y) {
+            const uint32_t dy=flipV?(height-1u-y):y;
+            const uint32_t *in=reinterpret_cast<const uint32_t *>(sBase+srcStride*y);
+            volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(dBase+dstStride*dy);
+            if(flipH) {for(uint32_t x=0;x<width;++x)out[width-1u-x]=in[x];}
+            else {for(uint32_t x=0;x<width;++x)out[x]=in[x];}
+        }
+        return true;
+    }
+    const bool ccw=(rotOpt==7u || rotOpt==6u || rotOpt==2u);
+    constexpr uint32_t kTile=16u;
+    for(uint32_t ty=0;ty<srcH;ty+=kTile) {
+        const uint32_t ye=(ty+kTile<srcH)?(ty+kTile):srcH;
+        for(uint32_t tx=0;tx<srcW;tx+=kTile) {
+            const uint32_t xe=(tx+kTile<srcW)?(tx+kTile):srcW;
+            if(!ccw) {
+                for(uint32_t y=ty;y<ye;++y) {
+                    const uint32_t *in=reinterpret_cast<const uint32_t *>(sBase+srcStride*y);
+                    const uint32_t dx=width-1u-y;
+                    for(uint32_t x=tx;x<xe;++x) {
+                        reinterpret_cast<volatile uint32_t *>(dBase+dstStride*x)[dx]=in[x];
+                    }
+                }
+            } else {
+                for(uint32_t y=ty;y<ye;++y) {
+                    const uint32_t *in=reinterpret_cast<const uint32_t *>(sBase+srcStride*y);
+                    for(uint32_t x=tx;x<xe;++x) {
+                        reinterpret_cast<volatile uint32_t *>(dBase+dstStride*(height-1u-x))[y]=in[x];
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+'''
+if 'copyRotatedBgra(' not in nld_txt:
+    anchor_helper = 'static bool convertHalfRows('
+    require(anchor_helper in nld_txt, 'NativeLegacyDisplay.cpp missing convertHalfRows anchor')
+    nld_txt = nld_txt.replace(anchor_helper, ROT_HELPER + anchor_helper, 1)
+
+    old_val = '''                reason=3;bool rectangles=true;
+                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+                for(unsigned offset: rectOffsets) {
+                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+                }
+                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                    reason=4;
+                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                    // which the request's rectangles already name as the whole display, is copied.
+                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                       nativeScanoutFormat(format,planes) &&
+                       memory && memory->metaCast("IOMemoryDescriptor") &&
+                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+                           native_legacy_surface_allocation(surface),memory->getLength())) {'''
+    new_val = '''                reason=3;
+                uint32_t r0[4]={}, r1[4]={};
+                memcpy(r0,bytes+kRequestRect0,sizeof(r0));
+                memcpy(r1,bytes+kRequestRect1,sizeof(r1));
+                const uint32_t opt0=word(kRequestOptions), opt1=word(kRequestOptions+4), opt2=word(kRequestOptions+8);
+                const uint32_t dimW=word(kRequestDims), dimH=word(kRequestDims+4);
+                const bool normRect=(r0[0]==0 && r0[1]==0 && r0[2]==width && r0[3]==height &&
+                                     r1[0]==0 && r1[1]==0 && r1[2]==width && r1[3]==height);
+                const bool swapRect=(r0[0]==0 && r0[1]==0 && r0[2]==height && r0[3]==width &&
+                                     r1[0]==0 && r1[1]==0 &&
+                                     ((r1[2]==width && r1[3]==height) || (r1[2]==height && r1[3]==width)));
+                const bool options=((opt0 & ~0x7u)==0 && opt1==0 && opt2==0);
+                const bool dimsOk=(dimW==width && dimH==height) || (swapRect && dimW==height && dimH==width);
+                if(width && height && (normRect || swapRect) && options && dimsOk) {
+                    reason=4;
+                    const uint32_t reqW=swapRect?height:width, reqH=swapRect?width:height;
+                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+                    if(native_legacy_surface_width(surface)>=reqW && native_legacy_surface_height(surface)>=reqH &&
+                       nativeScanoutFormat(format,planes) &&
+                       memory && memory->metaCast("IOMemoryDescriptor") &&
+                       native_legacy_surface_bounds(reqW,reqH,native_legacy_surface_stride(surface),
+                           native_legacy_surface_allocation(surface),memory->getLength())) {'''
+    require(old_val in nld_txt, 'NativeLegacyDisplay.cpp missing validateSwap anchor')
+    nld_txt = nld_txt.replace(old_val, new_val, 1)
+
+    old_xfer = '''        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+        }'''
+    new_xfer = '''        const auto *reqBytes=reinterpret_cast<const unsigned char *>(request);
+        uint32_t r0[4]={};memcpy(r0,reqBytes+kRequestRect0,sizeof(r0));
+        uint32_t rotOpt=0;memcpy(&rotOpt,reqBytes+kRequestOptions,4);rotOpt&=0x7u;
+        const bool swapped=(r0[2]==height && r0[3]==width);
+        const uint32_t reqW=swapped?height:width, reqH=swapped?width:height;
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(reqW,reqH,sourceStride,allocation,memory->getLength()) ||
+           native_legacy_surface_width(surface)<reqW || native_legacy_surface_height(surface)<reqH ||
+           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+        }
+        if(swapped || rotOpt!=0) {
+            static uint32_t lastRotLog=0xffffffffu;
+            const uint32_t rotTag=(swapped?0x100u:0u)|rotOpt;
+            if(lastRotLog!=rotTag){lastRotLog=rotTag;IOLog("[YUDI-ROT] active swapped=%u rotOpt=%u surf=%ux%u\\n",swapped?1u:0u,rotOpt,native_legacy_surface_width(surface),native_legacy_surface_height(surface));}
+            if(snapshotPin.deferFallbackKickIfActive())return;
+            directToBoot();
+            noteScanTaken(request,&scanBlank);
+            if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+            if(!source || !source->getVirtualAddress() || source->getLength()<allocation){OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;}
+            flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+            if(!copyRotatedBgra(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,rotOpt,swapped)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }'''
+    require(old_xfer in nld_txt, 'NativeLegacyDisplay.cpp missing kickOnce transfer anchor')
+    nld_txt = nld_txt.replace(old_xfer, new_xfer, 1)
+
 nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
