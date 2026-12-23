@@ -182,21 +182,8 @@ jobs:
             # 1. Python >= 3.11 (for tomllib in ./unixnu)
             if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
               if [ ! -x "$TOOLS/python/bin/python3" ]; then
-                echo "Installing standalone Python 3.12 ARM64..."
-                PY_URL=$(python3 - <<'PY'
-          import json, urllib.request
-          req = urllib.request.Request(
-              "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
-              headers={"User-Agent": "yudi-ci"}
-          )
-          rel = json.loads(urllib.request.urlopen(req, timeout=30).read())
-          for a in rel["assets"]:
-              n = a["name"]
-              if n.startswith("cpython-3.12.") and "aarch64-apple-darwin-install_only.tar.gz" in n:
-                  print(a["browser_download_url"])
-                  break
-          PY
-          )
+                echo "Installing standalone Python 3.12.16 ARM64..."
+                PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
                 dl_gh "$PY_URL" /tmp/py312.tar.gz
                 rm -rf "$TOOLS/python"
                 tar -xzf /tmp/py312.tar.gz -C "$TOOLS"
@@ -229,23 +216,8 @@ jobs:
 
             # 4. Prebuilt LLVM ARM64 (for llvm-objcopy, llvm-objdump, llvm-nm, ld.lld — do NOT shadow Apple clang!)
             if [ ! -x "$TOOLS/llvm/bin/llvm-objcopy" ]; then
-              echo "Installing official LLVM macOS ARM64..."
-              LLVM_URL=$(python3 - <<'PY'
-          import json, urllib.request
-          req = urllib.request.Request(
-              "https://api.github.com/repos/llvm/llvm-project/releases?per_page=10",
-              headers={"User-Agent": "yudi-ci"}
-          )
-          rels = json.loads(urllib.request.urlopen(req, timeout=30).read())
-          for rel in rels:
-              for a in rel.get("assets", []):
-                  n = a["name"]
-                  if n.startswith("LLVM-") and n.endswith("-macOS-ARM64.tar.xz"):
-                      print(a["browser_download_url"])
-                      raise SystemExit(0)
-          raise SystemExit("No LLVM macOS-ARM64 release asset found")
-          PY
-          )
+              echo "Installing official LLVM 23.1.5 macOS ARM64..."
+              LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-macOS-ARM64.tar.xz"
               dl_gh "$LLVM_URL" /tmp/llvm.tar.xz
               rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
               tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"

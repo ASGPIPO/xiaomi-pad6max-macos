@@ -126,6 +126,11 @@ def main() -> int:
         help="Set /product/product-soc-name (e.g. 'Snapdragon 8+ Gen 1') for About This Mac and machdep.cpu.brand_string",
     )
     ap.add_argument(
+        "--fairplay-defaults",
+        action="store_true",
+        help="Ensure /defaults has insecure_hpr=1 and fp-identity-scrambler-version=2 for ACM KE[0] and FairPlay Streaming",
+    )
+    ap.add_argument(
         "--verify-roundtrip",
         action="store_true",
         help="Verify lossless parse -> serialize byte identity before patching",
@@ -163,6 +168,15 @@ def main() -> int:
             raise SystemExit("ERROR: /product node not found in ADT")
         product.set_property("product-soc-name", args.soc_name.encode("ascii") + b"\x00")
         print(f"Set /product/product-soc-name -> {args.soc_name}")
+
+    if args.fairplay_defaults:
+        defaults = root.find("/defaults")
+        if defaults is None:
+            defaults = AdtNode(properties=[("name", 0, b"defaults\x00")])
+            root.children.append(defaults)
+        defaults.set_property("insecure_hpr", struct.pack("<I", 1))
+        defaults.set_property("fp-identity-scrambler-version", struct.pack("<I", 2))
+        print("Set /defaults/insecure_hpr=1 and /defaults/fp-identity-scrambler-version=2")
 
     if args.output is not None:
         out_bytes = serialize_adt(root)
