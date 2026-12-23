@@ -118,46 +118,6 @@ def main() -> None:
     (gen / 'core.c').unlink()
     (gen / 'core.c').write_text(core.replace(needle, replacement))
 
-    # Ported from Pong/ath11k: QCA6490 mobile HSP firmware has no MBSSID AP context for a STA.
-    # Linux v7.0's generic fallback labels even a STA VDEV as WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
-    # skip MBSSID AP flags for NL80211_IFTYPE_STATION and wire split link/vif callbacks in ath11k_ops.
-    mac_source = (source / 'mac.c').read_text()
-    mbssid_needle = '\tparams->mbssid_tx_vdev_id = 0;\n\n\tif (!test_bit('
-    mbssid_repl = (
-        '\tparams->mbssid_tx_vdev_id = 0;\n'
-        '\tif (arvif->vif->type == NL80211_IFTYPE_STATION) goto yudi_station_chains;\n\n'
-        '\tif (!test_bit('
-    )
-    if mac_source.count(mbssid_needle) != 1:
-        raise RuntimeError('ath11k mac.c vdev create params anchor not found')
-    mac_source = mac_source.replace(mbssid_needle, mbssid_repl)
-    chains_needle = '\tif (pdev->cap.supported_bands & WMI_HOST_WLAN_2G_CAP) {\n\t\tparams->chains'
-    if mac_source.count(chains_needle) != 1:
-        raise RuntimeError('ath11k mac.c STA chain setup anchor not found')
-    mac_source = mac_source.replace(chains_needle, 'yudi_station_chains:\n' + chains_needle)
-    ops_marker = 'static const struct ieee80211_ops ath11k_ops = {'
-    ops_adapter = (
-        'static void yudi_ath11k_vif_cfg_changed(struct ieee80211_hw *hw,\n'
-        '        struct ieee80211_vif *vif, u64 changed)\n'
-        '{\n'
-        '    ath11k_mac_op_bss_info_changed(hw, vif, &vif->bss_conf, changed);\n'
-        '}\n\n'
-    )
-    if mac_source.count(ops_marker) != 1:
-        raise RuntimeError('ath11k mac.c ath11k_ops anchor not found')
-    mac_source = mac_source.replace(ops_marker, ops_adapter + ops_marker)
-    bss_needle = '\t.bss_info_changed               = ath11k_mac_op_bss_info_changed,'
-    if mac_source.count(bss_needle) != 1:
-        raise RuntimeError('ath11k mac.c bss_info_changed anchor not found')
-    mac_source = mac_source.replace(
-        bss_needle,
-        bss_needle
-        + '\n\t.link_info_changed              = ath11k_mac_op_bss_info_changed,'
-        + '\n\t.vif_cfg_changed                = yudi_ath11k_vif_cfg_changed,',
-    )
-    (gen / 'mac.c').unlink()
-    (gen / 'mac.c').write_text(mac_source)
-
     # Record firmware crashes and last submitted WMI commands for diagnostics.
     mhi_source = (source / 'mhi.c').read_text()
     mhi_needle = '\tswitch (cb) {\n\tcase MHI_CB_SYS_ERROR:'
