@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
+import CoreWLAN
 import Darwin
+import IOKit
 import IOKit.ps
 
-// MARK: - Live Telemetry Model (v3.2: ultra-low idle CPU via lazy popover publishing)
+// MARK: - Live Telemetry Model (v3.3: ultra-low idle CPU + live CoreWLAN & IORegistry GPU)
 
 final class SystemStatsModel: ObservableObject {
     var cpuPercent: Double = 0
@@ -26,6 +28,7 @@ final class SystemStatsModel: ObservableObject {
     var netTotalOutMB: Double = 0
     var netHistory: [Double] = Array(repeating: 0, count: 40)
     var netIP: String = "--"
+    var netWifiInfo: String = "en0"
     var netPacketsIn: UInt64 = 0
     var netPacketsOut: UInt64 = 0
     var netErrors: UInt64 = 0
@@ -46,6 +49,8 @@ final class SystemStatsModel: ObservableObject {
     var uptimeText: String = "--"
     var kernelRelease: String = "25.5.0"
     var cpuBrand: String = "Snapdragon 8+ Gen 1 · 8 核"
+    var gpuModel: String = "Adreno 730 · NativeMetal"
+    var displayInfo: String = "2880×1800 · 120 Hz"
 
     var autoRotate: Bool = false
     var displayAngle: Int = 0
@@ -104,6 +109,7 @@ final class SystemStatsModel: ObservableObject {
             }
         }
         self.memTotalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        self.gpuModel = Self.detectGpuModel()
         self.autoRotate = FileManager.default.fileExists(atPath: rotateFlagPath)
         let scrollDef = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.swipescrolldirection"] as? Bool ?? true
         self.mouseNaturalScroll = scrollDef
@@ -249,6 +255,8 @@ final class SystemStatsModel: ObservableObject {
         }
         if isPopoverVisible || forceFull {
             sampleUptime()
+            sampleWifiInfo()
+            sampleDisplayInfo()
             if forceFull || (now - lastBattTime) >= 6.0 {
                 sampleBattery()
                 lastBattTime = now
@@ -452,6 +460,58 @@ final class SystemStatsModel: ObservableObject {
             battWatts = abs(battVolts * battAmps)
         }
     }
+
+    private static func detectGpuModel() -> String {
+        let matching = IOServiceMatching("IOAccelerator")
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
+            return "Adreno 730 · NativeMetal"
+        }
+        defer { IOObjectRelease(iter) }
+        var svc = IOIteratorNext(iter)
+        while svc != 0 {
+            defer { IOObjectRelease(svc); svc = IOIteratorNext(iter) }
+            if let prop = IORegistryEntryCreateCFProperty(svc, "model" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                if let s = prop as? String, !s.isEmpty {
+                    return "\(s) · NativeMetal"
+                } else if let d = prop as? Data, let s = String(data: d, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: "\0 \n")), !s.isEmpty {
+                    return "\(s) · NativeMetal"
+                }
+            }
+        }
+        return "Adreno 730 · NativeMetal"
+    }
+
+    private func sampleWifiInfo() {
+        guard let iface = CWWiFiClient.shared().interface() else {
+            netWifiInfo = "en0 · \(netIP)"
+            return
+        }
+        let rssi = iface.rssiValue()
+        let ch = iface.wlanChannel()
+        var parts: [String] = []
+        if let ssid = iface.ssid(), !ssid.isEmpty {
+            parts.append(ssid)
+        }
+        if let c = ch {
+            let band = c.channelBand == .band5GHz ? "5GHz" : (c.channelBand == .band2GHz ? "2.4GHz" : "6GHz")
+            parts.append("\(band) Ch\(c.channelNumber)")
+        }
+        if rssi != 0 {
+            parts.append("\(rssi) dBm")
+        }
+        netWifiInfo = parts.isEmpty ? "en0 · \(netIP)" : parts.joined(separator: " · ")
+    }
+
+    private func sampleDisplayInfo() {
+        let did = CGMainDisplayID()
+        if let mode = CGDisplayCopyDisplayMode(did) {
+            let w = mode.pixelWidth
+            let h = mode.pixelHeight
+            let hz = mode.refreshRate > 1 ? Int(mode.refreshRate.rounded()) : 120
+            displayInfo = "\(w)×\(h) · \(hz) Hz"
+        }
+    }
 }
 
 // MARK: - Sparkline View
@@ -500,7 +560,7 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Text("Xiaomi Pad 6 Max 14")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("v3.2")
+                        Text("v3.3")
                             .font(.system(size: 10, weight: .medium))
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .background(Color.primary.opacity(0.08))
@@ -600,6 +660,7 @@ struct DashboardView: View {
                         .frame(width: 90, height: 18)
                 }
                 Divider().opacity(0.4)
+                statRow("无线", model.netWifiInfo)
                 statRow("接口", "en0 · \(model.netIP)")
                 statRow("报文", "收 \(model.netPacketsIn) · 发 \(model.netPacketsOut) · 错 \(model.netErrors)")
             }
@@ -637,8 +698,8 @@ struct DashboardView: View {
                     Label("硬件与系统", systemImage: "desktopcomputer")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.blue)
-                    statRow("GPU", "Adreno 730v3 · NativeMetal V2")
-                    statRow("屏幕", "2880×1800 · 120 Hz (\(model.displayAngle)°)")
+                    statRow("GPU", model.gpuModel)
+                    statRow("屏幕", "\(model.displayInfo) (\(model.displayAngle)°)")
                     statRow("存储", String(format: "%.1f / %.0f GB (%d%%)", model.diskUsedGB, model.diskTotalGB, model.diskPercent))
                     statRow("运行", model.uptimeText)
                     statRow("系统", "XNU \(model.kernelRelease) · 26C5035r")
