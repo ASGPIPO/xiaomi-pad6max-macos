@@ -51,6 +51,28 @@ class TestAdtPatcher(unittest.TestCase):
         self.assertNotIn("has-round-cornered-mac-display", prop_names)
         self.assertIn("product-name", prop_names)
 
+    def test_soc_name_and_fairplay_defaults(self) -> None:
+        raw = self._sample_adt()
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "in.adt"
+            out = Path(td) / "out.adt"
+            inp.write_bytes(raw)
+            res = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts/patch_yudi_adt.py"),
+                    "--verify-roundtrip", "--soc-name", "Snapdragon 8+ Gen 1",
+                    "--fairplay-defaults", str(inp), "-o", str(out),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Snapdragon 8+ Gen 1", res.stdout)
+            parsed = adt.parse_adt(out.read_bytes())
+            prod = dict((k, v) for k, _, v in parsed.find("/product").properties)
+            self.assertEqual(prod["product-soc-name"], b"Snapdragon 8+ Gen 1\x00")
+            defs = dict((k, v) for k, _, v in parsed.find("/defaults").properties)
+            self.assertEqual(defs["insecure_hpr"], struct.pack("<I", 1))
+            self.assertEqual(defs["fp-identity-scrambler-version"], struct.pack("<I", 2))
+
 
 class TestBootImageGuards(unittest.TestCase):
     def _run_packer(self, kernel_bytes: bytes, kernel_args: str) -> subprocess.CompletedProcess:
@@ -121,6 +143,16 @@ class TestYudiPatchModules(unittest.TestCase):
         bl_joined = "\n".join(new for _, new in BL_REPLS)
         self.assertNotIn("backlight-no-sleep", bl_joined)
         self.assertEqual(apply_replacements("abc", [("b", "B")], "smoke"), "aBc")
+
+    def test_stage5_kernel_safety_regressions(self) -> None:
+        # 1. 4K yudi must never set kernel_stack_pages=2 (8 KiB stack overflow -> early boot hang)
+        bwp = (ROOT / "package/BootWatchdogPolicy.c").read_text()
+        self.assertNotIn("kernel_stack_pages=2", bwp)
+        # 2. ath11k nw_sta.c must guard NULL link_info_changed/vif_cfg_changed AND clamp nw_wifi_bss_get IE copy
+        ath = (ROOT / "scripts/build-yudi-ath11k.py").read_text()
+        self.assertIn("yudi_link_info_changed", ath)
+        self.assertIn("yudi_vif_cfg_changed", ath)
+        self.assertIn("sizeof(o->ie)", ath)
 
 
 if __name__ == "__main__":

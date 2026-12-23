@@ -110,6 +110,29 @@ jobs:
                 export GH_MIRROR="$FOUND_MIRROR"
                 git config --global --unset-all "url.${FOUND_MIRROR}https://github.com/.insteadOf" 2>/dev/null || true
                 git config --global "url.${FOUND_MIRROR}https://github.com/.insteadOf" "https://github.com/"
+                # Install lightweight urllib mirror shim for raw.githubusercontent.com / codeload.github.com (used by ./unixnu fetch)
+                mkdir -p "$HOME/yudi-tools/py-mirror"
+                cat > "$HOME/yudi-tools/py-mirror/sitecustomize.py" <<'PYSHIM'
+          import os, urllib.parse, urllib.request
+          _MIRROR = os.environ.get("GH_MIRROR", "")
+          _ORIG_OPEN = urllib.request.urlopen
+          _HOSTS = ("raw.githubusercontent.com", "codeload.github.com", "github.com")
+          def _patched_urlopen(url, *args, **kwargs):
+              if _MIRROR:
+                  raw_url = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+                  host = urllib.parse.urlsplit(raw_url).hostname or ""
+                  if host in _HOSTS and not raw_url.startswith(_MIRROR):
+                      mirrored = _MIRROR + raw_url
+                      if isinstance(url, urllib.request.Request):
+                          hdrs = {k: v for k, v in url.header_items() if k.lower() != "authorization"}
+                          url = urllib.request.Request(mirrored, data=url.data, headers=hdrs, method=url.get_method())
+                      else:
+                          url = mirrored
+              return _ORIG_OPEN(url, *args, **kwargs)
+          urllib.request.urlopen = _patched_urlopen
+          PYSHIM
+                echo "PYTHONPATH=$HOME/yudi-tools/py-mirror" >> "$GITHUB_ENV"
+                export PYTHONPATH="$HOME/yudi-tools/py-mirror"
               else
                 echo "WARN: No mirror responded; proceeding direct"
                 echo "GH_MIRROR=" >> "$GITHUB_ENV"
@@ -230,15 +253,47 @@ jobs:
                 tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
                 rm -f /tmp/llvm.tar.xz
               fi
-              # Ensure relocatable @loader_path/../lib works outside /opt/homebrew
-              if ! "$TOOLS/llvm/bin/llvm-objcopy" --version >/dev/null 2>&1; then
-                install_name_tool -add_rpath "@loader_path/../lib" "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
-                for dep in $(otool -L "$TOOLS/llvm/bin/llvm-objcopy" | awk '/@@HOMEBREW_PREFIX@@/{print $1}'); do
-                  base=$(basename "$dep")
-                  [ -f "$TOOLS/llvm/lib/$base" ] && install_name_tool -change "$dep" "@loader_path/../lib/$base" "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
+            fi
+            # Repair Homebrew bottle dylib deps (z3, zstd) & @@HOMEBREW_PREFIX@@ paths if llvm-objcopy cannot launch
+            if ! "$TOOLS/llvm/bin/llvm-objcopy" --version >/dev/null 2>&1; then
+              echo "Relocating LLVM bottle dylibs (fetching z3 & zstd runtime bottles from TUNA)..."
+              for dep_url in \
+                "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/z3-5.5.0.arm64_tahoe.bottle.tar.gz" \
+                "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/zstd-1.6.0.arm64_tahoe.bottle.tar.gz"; do
+                rm -rf /tmp/brew-dep && mkdir -p /tmp/brew-dep
+                curl -fL --connect-timeout 10 --max-time 120 "$dep_url" -o /tmp/brew-dep.tgz
+                tar -xzf /tmp/brew-dep.tgz -C /tmp/brew-dep
+                find /tmp/brew-dep -name '*.dylib' -exec cp -a {} "$TOOLS/llvm/lib/" \;
+                rm -rf /tmp/brew-dep /tmp/brew-dep.tgz
+              done
+              # Rewrite @@HOMEBREW_PREFIX@@ in lib/*.dylib and bin/*
+              for f in "$TOOLS/llvm/lib/"*.dylib; do
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                chmod u+w "$f" 2>/dev/null || true
+                b=$(basename "$f")
+                install_name_tool -id "@loader_path/$b" "$f" 2>/dev/null || true
+                for dep in $(otool -L "$f" | awk '/@@HOMEBREW_PREFIX@@|@@HOMEBREW_CELLAR@@|\/opt\/homebrew\//{print $1}'); do
+                  db=$(basename "$dep")
+                  if [ -e "$TOOLS/llvm/lib/$db" ]; then
+                    install_name_tool -change "$dep" "@loader_path/$db" "$f" 2>/dev/null || true
+                  fi
                 done
-                codesign --force --sign - "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
-              fi
+                codesign --force --sign - "$f" 2>/dev/null || true
+              done
+              for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as llvm-ar llvm-ranlib llvm-strip ld.lld lld lld-link; do
+                f="$TOOLS/llvm/bin/$t"
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                chmod u+w "$f" 2>/dev/null || true
+                install_name_tool -add_rpath "@loader_path/../lib" "$f" 2>/dev/null || true
+                for dep in $(otool -L "$f" | awk '/@@HOMEBREW_PREFIX@@|@@HOMEBREW_CELLAR@@|\/opt\/homebrew\//{print $1}'); do
+                  db=$(basename "$dep")
+                  if [ -e "$TOOLS/llvm/lib/$db" ]; then
+                    install_name_tool -change "$dep" "@loader_path/../lib/$db" "$f" 2>/dev/null || true
+                  fi
+                done
+                codesign --force --sign - "$f" 2>/dev/null || true
+              done
+              "$TOOLS/llvm/bin/llvm-objcopy" --version
             fi
             for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as ld.lld lld-link; do
               [ -x "$TOOLS/llvm/bin/$t" ] && ln -sf "$TOOLS/llvm/bin/$t" "$TOOLS/bin/$t"
