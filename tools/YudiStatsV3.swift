@@ -133,34 +133,6 @@ final class SystemStatsModel: ObservableObject {
         try? p.run()
     }
 
-    func rebootToAndroid() {
-        let alert = NSAlert()
-        alert.messageText = "重启到 HyperOS (Android)？"
-        alert.informativeText = "当前 macOS 为内存启动，正常重启后将自动回到原厂 HyperOS 系统。"
-        alert.addButton(withTitle: "立即重启")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "tell application \"System Events\" to restart"]
-            try? p.run()
-        }
-    }
-
-    func rebootToFastboot() {
-        let alert = NSAlert()
-        alert.messageText = "重启到 Fastboot 模式？"
-        alert.informativeText = "将请求系统重启；重启黑屏瞬间按住「音量下」即可进入 Fastboot，或从电脑串口发送 reboot fastboot now。"
-        alert.addButton(withTitle: "确认重启")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "tell application \"System Events\" to restart"]
-            try? p.run()
-        }
-    }
-
     func refresh() {
         sampleCPU()
         sampleMemory()
@@ -560,29 +532,6 @@ struct DashboardView: View {
                 quickToggle(icon: "hand.point.up.left", title: "触控板反向", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)
             }
             .padding(.vertical, 4)
-
-            // Row 6: Reboot buttons
-            HStack(spacing: 8) {
-                Button(action: model.rebootToAndroid) {
-                    Label("重启到 HyperOS", systemImage: "arrow.clockwise.circle")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.primary.opacity(0.07))
-                        .cornerRadius(9)
-                }
-                .buttonStyle(.plain)
-
-                Button(action: model.rebootToFastboot) {
-                    Label("重启到 Fastboot", systemImage: "wrench.and.screwdriver")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.primary.opacity(0.07))
-                        .cornerRadius(9)
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(12)
         .frame(width: 344)
