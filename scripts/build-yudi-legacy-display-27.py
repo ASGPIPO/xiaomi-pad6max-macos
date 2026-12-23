@@ -444,6 +444,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 
 
 KITS = ROOT / 'kits/sheng'
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or KITS.resolve().parent)
 # Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
 probe_txt = (KITS / 'LegacyDisplayProbe.cpp').read_text()
