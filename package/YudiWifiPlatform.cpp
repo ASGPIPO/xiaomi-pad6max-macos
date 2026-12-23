@@ -676,13 +676,13 @@ int fwGet(const char *path, const uint8_t **data, size_t *size) {
             uint64_t h = 0xcbf29ce484222325ULL;
             IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
             OSData *cid = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
-            if (cid && cid->getLength()) {
+            if (cid && cid->getLength() >= 8) {
                 const uint8_t *b = static_cast<const uint8_t *>(cid->getBytesNoCopy());
-                for (unsigned i = 0; i < cid->getLength(); ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
+                for (unsigned i = 0; i < 8; ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
             }
             if (chosen) chosen->release();
             uint8_t m[6] = {
-                (uint8_t)(((h >> 0) & 0xfcu) | 0x02u), // locally administered unicast
+                (uint8_t)(((h >> 0) & 0xfeu) | 0x02u), // exact match with ShengEthernet::radioAddress()
                 (uint8_t)(h >> 8), (uint8_t)(h >> 16), (uint8_t)(h >> 24), (uint8_t)(h >> 32), (uint8_t)(h >> 40)
             };
             snprintf(gWifi.macLine, sizeof(gWifi.macLine), "Intf0MacAddress=%02X%02X%02X%02X%02X%02X\n",

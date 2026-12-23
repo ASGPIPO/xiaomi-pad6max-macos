@@ -30,22 +30,28 @@ static u32 last_wmi[8], wmi_count;
 static void registered(struct ieee80211_hw *hw) { registered_hw = hw; }
 static int station_identity(struct ieee80211_hw *hw)
 {
-    if (is_valid_ether_addr(hw->wiphy->perm_addr)) return 0;
     const u8 *data; size_t bytes;
-    if (!lx_plat->fw_get || lx_plat->fw_get("wlan_mac.bin", &data, &bytes)) return -ENODEV;
-    size_t start=0;
-    for (size_t i=0;i<bytes;i++) if(data[i]=='=') start=i+1;
-    u8 address[6]={0};unsigned count=0;
-    for(size_t i=start;i<bytes && count<12;i++) {
-        u8 c=data[i];int value=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
-        if(value<0) {if(count)break;continue;}
-        address[count/2]=(address[count/2]<<4)|value;count++;
+    if (lx_plat->fw_get && !lx_plat->fw_get("wlan_mac.bin", &data, &bytes)) {
+        size_t start=0;
+        for (size_t i=0;i<bytes;i++) if(data[i]=='=') start=i+1;
+        u8 address[6]={0};unsigned count=0;
+        for(size_t i=start;i<bytes && count<12;i++) {
+            u8 c=data[i];int value=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
+            if(value<0) {if(count)break;continue;}
+            address[count/2]=(address[count/2]<<4)|value;count++;
+        }
+        if(count==12 && is_valid_ether_addr(address)) {
+            struct ath11k *ar=hw->priv;
+            lx_log(6,"Pong: board station MAC %02x:%02x:%02x:%02x:%02x:%02x (was %02x:%02x:%02x:%02x:%02x:%02x)",
+                   address[0],address[1],address[2],address[3],address[4],address[5],
+                   hw->wiphy->perm_addr[0],hw->wiphy->perm_addr[1],hw->wiphy->perm_addr[2],
+                   hw->wiphy->perm_addr[3],hw->wiphy->perm_addr[4],hw->wiphy->perm_addr[5]);
+            memcpy(hw->wiphy->perm_addr,address,6);memcpy(ar->mac_addr,address,6);
+            return 0;
+        }
     }
-    if(count!=12 || !is_valid_ether_addr(address)) return -EINVAL;
-    struct ath11k *ar=hw->priv;
-    memcpy(hw->wiphy->perm_addr,address,6);memcpy(ar->mac_addr,address,6);
-    lx_log(6,"Pong: installed board station identity before WMI vdev creation");
-    return 0;
+    if (is_valid_ether_addr(hw->wiphy->perm_addr)) return 0;
+    return -ENODEV;
 }
 void pong_ath11k_wmi_submitted(u32 id)
 { last_wmi[wmi_count++ % ARRAY_SIZE(last_wmi)] = id; }

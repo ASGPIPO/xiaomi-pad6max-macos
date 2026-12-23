@@ -118,6 +118,75 @@ def main() -> None:
     (gen / 'core.c').unlink()
     (gen / 'core.c').write_text(core.replace(needle, replacement))
 
+    # Ported from Pong/ath11k: QCA6490 mobile HSP firmware has no MBSSID AP context for a STA.
+    # Linux v7.0's generic fallback labels even a STA VDEV as WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
+    # skip MBSSID AP flags for NL80211_IFTYPE_STATION and wire split link/vif callbacks in ath11k_ops.
+    mac_source = (source / 'mac.c').read_text()
+    mbssid_needle = '\tparams->mbssid_tx_vdev_id = 0;\n\n\tif (!test_bit('
+    mbssid_repl = (
+        '\tparams->mbssid_tx_vdev_id = 0;\n'
+        '\tif (arvif->vif->type == NL80211_IFTYPE_STATION) goto yudi_station_chains;\n\n'
+        '\tif (!test_bit('
+    )
+    if mac_source.count(mbssid_needle) != 1:
+        raise RuntimeError('ath11k mac.c vdev create params anchor not found')
+    mac_source = mac_source.replace(mbssid_needle, mbssid_repl)
+    chains_needle = '\tif (pdev->cap.supported_bands & WMI_HOST_WLAN_2G_CAP) {\n\t\tparams->chains'
+    if mac_source.count(chains_needle) != 1:
+        raise RuntimeError('ath11k mac.c STA chain setup anchor not found')
+    mac_source = mac_source.replace(chains_needle, 'yudi_station_chains:\n' + chains_needle)
+    ops_marker = 'static const struct ieee80211_ops ath11k_ops = {'
+    ops_adapter = (
+        'static void yudi_ath11k_vif_cfg_changed(struct ieee80211_hw *hw,\n'
+        '        struct ieee80211_vif *vif, u64 changed)\n'
+        '{\n'
+        '    ath11k_mac_op_bss_info_changed(hw, vif, &vif->bss_conf, changed);\n'
+        '}\n\n'
+    )
+    if mac_source.count(ops_marker) != 1:
+        raise RuntimeError('ath11k mac.c ath11k_ops anchor not found')
+    mac_source = mac_source.replace(ops_marker, ops_adapter + ops_marker)
+    bss_needle = '\t.bss_info_changed               = ath11k_mac_op_bss_info_changed,'
+    if mac_source.count(bss_needle) != 1:
+        raise RuntimeError('ath11k mac.c bss_info_changed anchor not found')
+    mac_source = mac_source.replace(
+        bss_needle,
+        bss_needle
+        + '\n\t.link_info_changed              = ath11k_mac_op_bss_info_changed,'
+        + '\n\t.vif_cfg_changed                = yudi_ath11k_vif_cfg_changed,',
+    )
+    (gen / 'mac.c').unlink()
+    (gen / 'mac.c').write_text(mac_source)
+
+    # Record firmware crashes and last submitted WMI commands for diagnostics.
+    mhi_source = (source / 'mhi.c').read_text()
+    mhi_needle = '\tswitch (cb) {\n\tcase MHI_CB_SYS_ERROR:'
+    mhi_repl = (
+        '    if (cb == MHI_CB_SYS_ERROR || cb == MHI_CB_EE_RDDM || cb == MHI_CB_FATAL_ERROR) {\n'
+        '        extern void pong_ath11k_mhi_failed(struct mhi_controller *, int);\n'
+        '        pong_ath11k_mhi_failed(mhi_cntrl, cb);\n'
+        '        ab_pci->mhi_pre_cb = cb;\n'
+        '        return;\n'
+        '    }\n'
+        + mhi_needle
+    )
+    if mhi_source.count(mhi_needle) == 1:
+        (gen / 'mhi.c').unlink()
+        (gen / 'mhi.c').write_text(mhi_source.replace(mhi_needle, mhi_repl))
+
+    wmi_source = (source / 'wmi.c').read_text()
+    wmi_needle = '\tstruct ath11k_base *ab = wmi_ab->ab;\n\n\tmight_sleep();'
+    wmi_repl = (
+        '\tstruct ath11k_base *ab = wmi_ab->ab;\n'
+        '\textern void pong_ath11k_wmi_submitted(u32);\n'
+        '\tif (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags)) return -ESHUTDOWN;\n'
+        '\tpong_ath11k_wmi_submitted(cmd_id);\n\n'
+        '\tmight_sleep();'
+    )
+    if wmi_source.count(wmi_needle) == 1:
+        (gen / 'wmi.c').unlink()
+        (gen / 'wmi.c').write_text(wmi_source.replace(wmi_needle, wmi_repl))
+
     mac = (shared / 'src/nw_mac80211.c').read_text()
     mac += r"""
 struct ieee80211_sta *ieee80211_find_sta_by_ifaddr(struct ieee80211_hw *hw, const u8 *addr, const u8 *local) {
