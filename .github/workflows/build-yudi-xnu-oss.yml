@@ -98,7 +98,7 @@ jobs:
               subprocess.check_output(["xcodebuild", "-version"])
               + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
           )
-          key = "yudi-macos27-xnu12377-s2-" + hashlib.sha256(version).hexdigest()[:16]
+          key = "yudi-macos27-xnu12377-oss-v1-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
               out.write(f"key={key}\n")
           PY
