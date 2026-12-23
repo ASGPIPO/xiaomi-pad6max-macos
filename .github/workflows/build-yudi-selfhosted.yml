@@ -410,15 +410,22 @@ jobs:
             git_retry git -C UniXNU fetch --prune origin
           fi
           git -C UniXNU checkout --force "origin/${CORE_REF}" 2>/dev/null || git -C UniXNU checkout --force "${CORE_REF}"
-          # Initialize submodules gently one-by-one with retry to avoid 429 rate limits on mirrors
+          # Initialize/repair submodules one-by-one with --force and retry (recovers any partial/dirty tree)
           for sm in $(git -C UniXNU config --file .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}'); do
-            if [ ! -e "UniXNU/$sm/.git" ]; then
-              git_retry git -C UniXNU submodule update --init --recursive -- "$sm"
-              sleep 1
-            else
-              git -C UniXNU submodule update --init --recursive -- "$sm" || git_retry git -C UniXNU submodule update --init --recursive -- "$sm"
+            if [ -e "UniXNU/$sm/.git" ]; then
+              git -C "UniXNU/$sm" reset --hard HEAD >/dev/null 2>&1 || true
+              git -C "UniXNU/$sm" clean -fdx >/dev/null 2>&1 || true
+            fi
+            git_retry git -C UniXNU submodule update --init --force --recursive -- "$sm"
+            # Verify working tree is actually populated (not just an empty dir with .git from an earlier failed clone)
+            if [ "$(find "UniXNU/$sm" -maxdepth 2 -not -name '.git' -not -path "UniXNU/$sm" | wc -l | tr -d ' ')" -eq 0 ]; then
+              echo "WARN: $sm working tree is empty; nuking and re-cloning submodule cleanly..."
+              rm -rf "UniXNU/$sm" "UniXNU/.git/modules/$sm"
+              git_retry git -C UniXNU submodule update --init --force --recursive -- "$sm"
             fi
           done
+          test -f UniXNU/drivers/ArmDTPlatform/ArmDTPlatform.cpp
+          test -f UniXNU/drivers/ArmCpu/ArmCpu.cpp
 
           # 3. UniXNU-sheng reference (pinned commit)
           SHENG_SHA="632d260efe314b07a481d260367b4d4984a2c4b2"
