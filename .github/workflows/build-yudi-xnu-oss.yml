@@ -137,30 +137,19 @@ jobs:
           cp UniXNU-sheng/scripts/usb-xdci-26C5035r.json yudi-device/scripts/
           cp UniXNU-sheng/scripts/usb-xhci-26C5035r.json yudi-device/scripts/
           cp yudi-port-lab/package/Yudi*.c yudi-port-lab/package/Yudi*.cpp yudi-port-lab/package/Yudi*.h yudi-device/package/
-          cp yudi-port-lab/package/AksDiagExport.h yudi-port-lab/package/FairPlayIdentity.cpp yudi-port-lab/package/FairPlayIdentity.h yudi-device/package/
-          python3 - <<'PY_BWP'
-          from pathlib import Path
-          bwp = Path("yudi-device/package/BootWatchdogPolicy.c")
-          if bwp.is_file():
-              txt = bwp.read_text()
-              # Inject full macOS vmm-hide (Apple ID, iCloud, APNs, IDS, Weather VFX, ControlCenter) + platform-sleep=1 + pure-system disable-jobs
-              if "vmm-hide=" not in txt and '"disable-jobs=' in txt:
-                  txt = txt.replace(
-                      '"disable-jobs=com.apple.ReportMemoryException "',
-                      '"disable-jobs=com.apple.ReportMemoryException,com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,com.apple.intelligenceplatformd,com.apple.intelligenceflowd,com.apple.siriinferenced,com.apple.suggestd,com.apple.triald,com.apple.SubmitDiagInfo "',
-                      1,
-                  )
-              if "vmm-hide=" not in txt and "PE_builtin_boot_args[]=" in txt:
-                  anchor = 'disable-watchdogd=1'
-                  if anchor in txt:
-                      txt = txt.replace(
-                          anchor,
-                          anchor + ' platform-sleep=1 acm_fastsim=1 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget',
-                          1,
-                      )
-              bwp.write_text(txt)
-              print("Patched BootWatchdogPolicy.c: builtin vmm-hide + platform-sleep=1 + pure-system disable-jobs")
-          PY_BWP
+          cp yudi-port-lab/package/AksDiagExport.h yudi-port-lab/package/FairPlayIdentity.cpp yudi-port-lab/package/FairPlayIdentity.h yudi-port-lab/package/BootWatchdogPolicy.c yudi-device/package/
+          cp -r yudi-port-lab/drivers/YudiAth11k yudi-device/drivers/
+          git -C UniXNU-sheng submodule update --init --depth 1 drivers/Ath12kWifi
+          if [ ! -d linux-ath11k/.git ]; then
+            git clone --depth 1 --filter=blob:none --sparse --branch v6.14 https://github.com/torvalds/linux.git linux-ath11k
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath drivers/bus/mhi include
+          fi
+          python3 yudi-port-lab/scripts/build-yudi-ath11k.py \
+            --linux "$PWD/linux-ath11k" \
+            --shared "$PWD/UniXNU-sheng/drivers/Ath12kWifi" \
+            --output-dir "$PWD/build-ath11k"
+          echo "YUDI_ATH11K_OBJ=$PWD/build-ath11k/YudiAth11k-linked.o" >> "$GITHUB_ENV"
+          echo "YUDI_ATH12K_INC=$PWD/UniXNU-sheng/drivers/Ath12kWifi/include" >> "$GITHUB_ENV"
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-ath11k.py yudi-device/scripts/
