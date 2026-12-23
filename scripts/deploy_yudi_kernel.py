@@ -42,7 +42,7 @@ DEFAULT_KERNEL_ARGS = (
     "aks=1 offline-hid-input=1 offline-hid-home=1 "
     "touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 "
-    "cpufreq=4 cpufreq-mem-bcm=2 vsync=120 vsync-fixed=1 "
+    "cpufreq=4 cpufreq-mem-bcm=2 cpufreq-e-min=1200 vsync=120 vsync-fixed=1 "
     "gpu-perf=10 gpu-import-rw-coherent=1 ir3-debug=noaliastex "
     "yudi-cdc=1 yudi-cdc-smmu=1 yudi-auto=1 lite=1 "
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "

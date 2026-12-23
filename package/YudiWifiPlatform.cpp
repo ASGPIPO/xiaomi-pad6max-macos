@@ -1133,7 +1133,7 @@ extern "C" int yudi_wifi_status_text(char *out, size_t cap) {
 }
 
 extern "C" void sheng_wifi_probe(void) {
-    unsigned enabled = 0, smmuOk = 0, delaySec = 10u;
+    unsigned enabled = 0, smmuOk = 0, delaySec = 0u;
     if (!PE_parse_boot_argn("wifi", &enabled, sizeof enabled) || enabled != 1) return;
     (void)PE_parse_boot_argn("wifi-smmu", &smmuOk, sizeof smmuOk);
     (void)PE_parse_boot_argn("wifi-delay", &delaySec, sizeof delaySec);

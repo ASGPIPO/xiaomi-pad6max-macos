@@ -84,7 +84,7 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    "disable-jobs=com.apple.ReportMemoryException,com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,com.apple.intelligenceplatformd,com.apple.intelligenceflowd,com.apple.siriinferenced,com.apple.suggestd,com.apple.triald,com.apple.SubmitDiagInfo,com.apple.routined,com.apple.homeenergyd "
+    "disable-jobs=com.apple.ReportMemoryException,com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,com.apple.intelligenceplatformd,com.apple.intelligenceflowd,com.apple.siriinferenced,com.apple.suggestd,com.apple.triald,com.apple.SubmitDiagInfo,com.apple.routined,com.apple.homeenergyd,com.apple.PerfPowerServices "
 #else
     "disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException "
 #endif

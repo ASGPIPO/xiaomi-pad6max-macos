@@ -33,6 +33,10 @@ jobs:
       UNIXNU_XNU_TARGET: "macosx"
       YUDI_PLACEHOLDER_FW: "1"
       GITHUB_TOKEN: ${{ github.token }}
+      LC_ALL: C
+      LANG: C
+      LC_TIME: C
+      TZ: UTC
       WS_ROOT: /Users/chuzu/yudi-ci-ws
     steps:
       - name: Configure proxy, toolchain, and persistent workspace
@@ -584,6 +588,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$WS_ROOT/UniXNU"
+          # Force XNU version.c/version.o regeneration under LC_ALL=C so Darwin Kernel Version
+          # always carries an English build date (prevents 1970-01-01 RTC fallback on zh_CN hosts!).
+          find out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu \( -name "version.c" -o -name "version.o" -o -name "vers.c" -o -name "vers.o" \) -delete 2>/dev/null || true
           if ! ./unixnu build kernel --os macos-27 --skip-prelink; then
             echo "=== BUILD FAILED: LAST 120 LINES OF LOGS ==="
             for f in out/yudi/macos-27.3-26C5035r/yudi_macos27/logs/*.log; do
