@@ -44,11 +44,11 @@ DEFAULT_KERNEL_ARGS = (
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 "
     "cpufreq=4 cpufreq-mem-bcm=2 cpufreq-e-min=1200 vsync=120 vsync-fixed=1 "
     "gpu-perf=10 gpu-import-rw-coherent=1 ir3-debug=noaliastex "
-    "yudi-cdc=1 yudi-cdc-smmu=1 yudi-auto=1 lite=1 "
+    "yudi-cdc=1 yudi-cdc-smmu=1 lite=1 "
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 "
     "gpu-power=9 gpu-ttbr=1 gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 "
-    "ci-mps=0 ca-triple-buffer=1 buttons=1 yudi-auto-delay=75 platform-sleep=1"
+    "ci-mps=0 ca-triple-buffer=1 buttons=1 platform-sleep=1"
 )
 
 
@@ -271,7 +271,7 @@ def wait_and_verify(stage_name: str, timeout_s: int, fallback_dir: Path, log_pat
         "echo '--- AKS/METAL/SGX ---'; ioreg -r -c IOService -d 4 | grep -E 'AppleKeyStore|NativeAdrenoMetal|sgx|YudiBattery|ShengWifi' | head -n 15; "
         "echo '--- CS_STATS ---'; sysctl vm.cs_native4k_stats; "
         "echo '--- TOP_CPU ---'; ps -Ao pid,pcpu,rss,comm -r | head -n 8",
-        timeout=10,
+        timeout=45,
     )
     print(probe.stdout)
     return True

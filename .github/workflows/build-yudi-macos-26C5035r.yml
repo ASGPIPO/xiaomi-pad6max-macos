@@ -430,7 +430,6 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_sleep_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\n"
                   "static volatile uint32_t yudi_apps_smmu_held;\n"
                   "__attribute__((weak, visibility(\"hidden\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\n"

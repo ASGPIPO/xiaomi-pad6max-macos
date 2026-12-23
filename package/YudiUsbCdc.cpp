@@ -89,6 +89,8 @@ int yudi_wifi_status_text(char *, size_t) __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -1050,6 +1052,34 @@ static void handleConsoleCmd(const char *cmd) {
             }
         } else {
             conPrint("batt: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "sleep")) {
+        if (&sheng_sleep_stats) {
+            snprintf(buf, sizeof(buf),
+                     "sleep st=%d sleeps=%d lid_w=%d pwr_w=%d closed=%d rc=%d will=%d woke=%d\r\n",
+                     sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2],
+                     sheng_sleep_stats[3], sheng_sleep_stats[4], sheng_sleep_stats[5],
+                     sheng_sleep_stats[6], sheng_sleep_stats[7]);
+            conPrint(buf);
+        } else {
+            conPrint("sleep: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "slpi check")) {
+        if (yudi_modem_read_file) {
+            static const char *const kPaths[] = {
+                "image/slpi.mdt", "image/slpi.b00", "image/slpisplit.mdt",
+                "image/btfw.tlv", "image/hpbtfw21.tlv", "image/hpnv21.bin",
+            };
+            for (unsigned i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+                uint8_t *d = nullptr;
+                size_t sz = 0;
+                const int rc = yudi_modem_read_file(kPaths[i], &d, &sz);
+                snprintf(buf, sizeof(buf), "modem_file %s rc=%d sz=%zu\r\n", kPaths[i], rc, sz);
+                conPrint(buf);
+                if (d && sz) IOFreeData(d, sz);
+            }
+        } else {
+            conPrint("slpi check: unavailable\r\n");
         }
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;

@@ -475,6 +475,14 @@ probe_txt = probe_txt.replace(
     'if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);',
     'if(dtAttached && displayTreeParent)nub->detachFromParent(displayTreeParent,gIODTPlane);'
 )
+# Pull SM8475 ShengSleep.o strongly out of libYudiLegacyDisplay.a (avoid weak_import skipping archive member).
+require('extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));' in probe_txt,
+        'LegacyDisplayProbe.cpp missing sheng_sleep_probe weak_import declaration')
+probe_txt = probe_txt.replace(
+    'extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));',
+    'extern "C" void sheng_sleep_probe(void);',
+    1,
+)
 probe_src.write_text(probe_txt)
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 

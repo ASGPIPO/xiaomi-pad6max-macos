@@ -919,7 +919,7 @@ void msiIrq(void *) {
 }
 
 void attachMsiIrq() {
-    unsigned wantIrq = 1u;
+    unsigned wantIrq = 0u;
     (void)PE_parse_boot_argn("wifi-msi-irq", &wantIrq, sizeof wantIrq);
     if (!wantIrq || !armcpu_spi_attach || !gWifi.dbi.v || gWifi.msiAttached) return;
     gWifi.msiEmpty = 0u;
