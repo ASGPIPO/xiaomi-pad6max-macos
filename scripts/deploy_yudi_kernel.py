@@ -70,7 +70,17 @@ def download_from_ci(run_id: str, dest_dir: Path) -> Path:
                 print(f"Found self-hosted Release artifact: {name}")
                 run([str(GH_BIN), "release", "download", "ci-artifacts", "--repo", GH_REPO, "-p", name, "-D", str(dest_dir), "--clobber"])
                 tarball = dest_dir / name
-                run(["sh", "-c", f"zstd -dc '{tarball}' | tar -xf - -C '{dest_dir}'"])
+                zstd_bin = shutil.which("zstd") or ("/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None)
+                if zstd_bin:
+                    run(["sh", "-c", f"'{zstd_bin}' -dc '{tarball}' | tar -xf - -C '{dest_dir}'"])
+                else:
+                    # Fallback: use macOS libarchive tar (supports zstd natively) or Lima VM zstd
+                    p = subprocess.run(["tar", "-xf", str(tarball), "-C", str(dest_dir)], capture_output=True)
+                    if p.returncode != 0:
+                        rel_tb = tarball.resolve().relative_to(SCRATCH.resolve())
+                        rel_dd = dest_dir.resolve().relative_to(SCRATCH.resolve())
+                        env = dict(os.environ, LIMA_HOME=str(SCRATCH / "lima-home"))
+                        run([str(LIMA_BIN), "shell", "yudi-linux", "--", "sh", "-c", f"zstd -dc '/workspace/yudi/{rel_tb}' | tar -xf - -C '/workspace/yudi/{rel_dd}'"], env=env)
                 unpre = dest_dir / "mach.development.bcm2837.unstripped.noctf"
                 assert unpre.is_file(), f"Missing {unpre} after extracting {tarball}"
                 return unpre
