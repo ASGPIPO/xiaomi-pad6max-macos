@@ -434,8 +434,8 @@ jobs:
             (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k \
               || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k)
           fi
-          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ]; then
-            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi include
+          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ] || [ ! -f linux-ath11k/drivers/soc/qcom/qmi_interface.c ] || [ ! -f linux-ath11k/lib/rbtree.c ]; then
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
           fi
 
           if [ "${{ inputs.clean_build }}" = "true" ]; then
