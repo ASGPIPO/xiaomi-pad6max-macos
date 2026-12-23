@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Stage the Xiaomi Pad 6 Max 14 (yudi, SM8475) device tree for UniXNU builds.
+
+Single source of truth shared by both GitHub-hosted (`build-yudi-xnu-oss.yml`)
+and self-hosted M1 Pro (`build-yudi-selfhosted.yml`) workflows.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+GPU_POWER_BOARD_REPLS: list[tuple[str, str]] = [
+    ("#define GPB_GCC_GPU_PAGE 0x00171000ULL", "#define GPB_GCC_GPU_PAGE 0x00181000ULL"),
+    ("#define GPB_GCC_VOTE_PAGE 0x00152000ULL", "#define GPB_GCC_VOTE_PAGE 0x00162000ULL"),
+    (
+        "#define GPB_CC_CXO_AON_CLK 0x9004",
+        "#define GPB_CC_CXO_AON_CLK 0x9004\n"
+        "#define GPB_CC_XO_RCGR 0x9010\n"
+        "#define GPB_CC_HUB_AON_CLK 0x93e8\n"
+        "#define GPB_CC_CAPE_PROBE_REG 0x9534",
+    ),
+    (
+        "io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | sel << 8 | div)",
+        "io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4, (cfg & ~GPB_RCG_CFG_CLEAR) | (1u << 20) | sel << 8 | div)",
+    ),
+    (
+        "\n".join([
+            "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+            "        uint32_t m0 = 0, op0 = 0;",
+            "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+            "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1e, 0xbaaa)) goto io;",
+            "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x16, 0xeaaa)) goto io;",
+            "        o->step = 3;",
+            "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+            "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_RESET_N) ||",
+            "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, GPB_PLL_RUN)) goto io;",
+            "        e = 1;",
+            "        for (unsigned i = 0; i < 1500; ++i) {",
+            "            ++o->lock_polls;",
+            "            if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v)) goto io;",
+            "            if (v & GPB_PLL_LOCK_DET) {e = 0; break;}",
+            "            if (io->delay_us) io->delay_us(io->cookie, 1);",
+            "        }",
+            "        if (e) {o->failed = 1; goto out;}",
+            "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &v) ||",
+            "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, v | GPB_PLL_OUT_MASK) ||",
+            "            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &v) ||",
+            "            io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, v | GPB_PLL_OUTCTRL)) goto io;",
+            "    }",
+            "    o->step = 4;",
+            "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 5, 5, &o->hub_cfg, &o->hub_polls);",
+            "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+            "    o->step = 5;",
+            "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 3, 3, &o->gmu_cfg, &o->gmu_polls);",
+            "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+            "    o->step = 6;",
+            "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+        ]),
+        "\n".join([
+            "    /* SM8475 (Cape): enable GCC SNOC DVM GFX clock, configure PLL0/PLL1 in STANDBY with RESET_N asserted,",
+            "     * write Cape probe 0x9534=0, set HW_CLK_CTRL RCGs (GMU/HUB/XO), and enable hub_aon_clk (0x93e8). */",
+            "    if (gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX)) goto io;",
+            "    if (io->delay_us) io->delay_us(io->cookie, 10);",
+            "    if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {",
+            "        uint32_t m0 = 0, op0 = 0;",
+            "        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_MODE, &m0) || gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL0 + GPB_PLL_OPMODE, &op0)) goto io;",
+            "        if (!gpb_pll_running(m0, op0) && gpb_pll_configure(io, r, GPB_CC_PLL0, 0x1d, 0xb000)) goto io;",
+            "        if (gpb_pll_configure(io, r, GPB_CC_PLL1, 0x34, 0x1555)) goto io;",
+            "    }",
+            "    o->step = 3;",
+            "    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CAPE_PROBE_REG, 0)) goto io;",
+            "    o->step = 4;",
+            "    e = gpb_rcg_set(io, r, GPB_CC_HUB_RCGR, 6, 3, &o->hub_cfg, &o->hub_polls);",
+            "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+            "    o->step = 5;",
+            "    e = gpb_rcg_set(io, r, GPB_CC_GMU_RCGR, 6, 2, &o->gmu_cfg, &o->gmu_polls);",
+            "    if (e) {o->failed = e < 0 ? 2 : 1; goto out;}",
+            "    { uint32_t xo_cfg = 0; unsigned xo_polls = 0; e = gpb_rcg_set(io, r, GPB_CC_XO_RCGR, 0, 1, &xo_cfg, &xo_polls); if (e) {o->failed = e < 0 ? 2 : 1; goto out;} }",
+            "    o->step = 6;",
+            "    if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_AON_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_AON_CLK) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||",
+            "        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;",
+        ]),
+    ),
+]
+
+GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
+    (
+        "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX;",
+        "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX || off == GPB_GCC_GPU_SNOC_DVM_GFX;",
+    ),
+    (
+        "           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK;",
+        "           off == GPB_CC_CXO_CLK || off == GPB_CC_HUB_CX_INT_CLK || off == GPB_CC_XO_RCGR || off == GPB_CC_XO_RCGR + 4 || off == GPB_CC_HUB_AON_CLK || off == GPB_CC_CAPE_PROBE_REG;",
+    ),
+    (
+        "    base[(bank0 + 0x4) / 4] = 0x301;",
+        "    { uint32_t yActlr = 0x301u; PE_parse_boot_argn(\"gpu-actlr\", &yActlr, sizeof yActlr); base[(bank0 + 0x4) / 4] = yActlr; }",
+    ),
+    (
+        "    gActlrSet = base[(bank0 + 0x4) / 4];",
+        "    gActlrSet = base[(bank0 + 0x4) / 4];\n    IOLog(\"[YUDI-GPU-ACTLR] pre=0x%x set=0x%x sacr=0x%x\\n\", gActlr, gActlrSet, gSacr);",
+    ),
+    (
+        "    coherenceProbe(vm);",
+        "    coherenceProbe(vm);\n    IOLog(\"[YUDI-GPU-COH] %s | %s\\n\", native_gpu_coherence_row, native_gpu_walk_row);",
+    ),
+    (
+        "    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);",
+        "    gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);\n    for (uint32_t qi = 0; qi < 4; ++qi) gpuWr(0x3c03u + qi, 0x00071620u);",
+    ),
+    (
+        "    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);",
+        "    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0f);\n    gpuWr(0x00841u, 1u); gpuWr(0x00adau, 1u); gpuWr(0x00b30u, 1u);",
+    ),
+    (
+        "constexpr uint64_t kCmdDbBase = 0x81c60000, kCmdDbBytes = 0x20000;",
+        "constexpr uint64_t kCmdDbBase = 0x80860000, kCmdDbBytes = 0x20000;",
+    ),
+    (
+        "constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};",
+        "constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b290000, 0x03d00000, 0x03d9e000};",
+    ),
+    (
+        "constexpr uint64_t kZapPhys = 0x9b09a000, kZapBytes = 0x2000;",
+        "constexpr uint64_t kZapPhys = 0x8b91a000, kZapBytes = 0x2000;",
+    ),
+    (
+        "r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, hi - lo);",
+        "r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, (hi - lo + 0xfff) & ~0xfffull);",
+    ),
+    (
+        "gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202);",
+        "gmuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020000);",
+    ),
+    (
+        "\n".join([
+            "    if (gpuRd(A740_RBBM_CLOCK_CNTL) != 0x8aa8aa82) {",
+            "        for (unsigned i = 0; i < NATIVE_ADRENO_A740_HWCG_COUNT; ++i) gpuWr(NativeAdrenoA740Hwcg[i][0], NativeAdrenoA740Hwcg[i][1]);",
+            "        gpuWr(A740_RBBM_CLOCK_CNTL, 0x8aa8aa82);",
+            "    }",
+        ]),
+        "\n".join([
+            "    /* SM8475 Adreno 730v3 exact Linux mainline a730_hwcg (fixes RBBM_CLOCK_CNTL3_TP0=0x22220222 & SP0/UCHE/HLSQ_2). */",
+            "    (void)NativeAdrenoA740Hwcg;",
+            "    static const uint32_t kYudiA730Hwcg[][2] = {",
+            "        {0x000b0, 0x02222222}, {0x000b4, 0x02022222}, {0x000bc, 0x0000f3cf}, {0x000b8, 0x00000080},",
+            "        {0x000c0, 0x22222220}, {0x000c4, 0x22222222}, {0x000c8, 0x22220222}, {0x000cc, 0x00222222},",
+            "        {0x000e0, 0x77777777}, {0x000e4, 0x77777777}, {0x000e8, 0x77777777}, {0x000ec, 0x00077777},",
+            "        {0x000d0, 0x11111111}, {0x000d4, 0x11111111}, {0x000d8, 0x11111111}, {0x000dc, 0x00011111},",
+            "        {0x0010b, 0x22222222}, {0x00110, 0x00000004}, {0x0010f, 0x00000002},",
+            "        {0x000f0, 0x22222222}, {0x000f4, 0x01002222}, {0x000f8, 0x00002220}, {0x00100, 0x44000f00},",
+            "        {0x00104, 0x25222022}, {0x00105, 0x00555555}, {0x00106, 0x00000011}, {0x00107, 0x00440044},",
+            "        {0x00108, 0x04222222}, {0x00286, 0x00000222}, {0x00285, 0x00222222}, {0x00114, 0x02222223},",
+            "        {0x00111, 0x00002222}, {0x00288, 0x00222222}, {0x00287, 0x00002222}, {0x0010a, 0x00000000},",
+            "        {0x00116, 0x04104004}, {0x00113, 0x00000000}, {0x00109, 0x00004000}, {0x00115, 0x00000200},",
+            "        {0x00112, 0x00002222}, {0x0011b, 0x00002222}, {0x0011c, 0x00000000}, {0x0011d, 0x00000000},",
+            "        {0x00117, 0x00000002}, {0x00284, 0x55555552}, {0x00260, 0x00000223}, {0x000ae, 0x8aa8aa82},",
+            "        {0x00533, 0x00000182}, {0x00044, 0x00000000}, {0x00042, 0x00000000},",
+            "        {0x00118, 0x00000222}, {0x00119, 0x00000111}, {0x0011a, 0x00000555},",
+            "    };",
+            "    if (bootArg(\"gpu-hwcg\", 1) == 0) {",
+            "        gpuWr(A740_RBBM_CLOCK_CNTL, 0);",
+            "    } else if (gpuRd(A740_RBBM_CLOCK_CNTL) != 0x8aa8aa82) {",
+            "        for (unsigned i = 0; i < sizeof(kYudiA730Hwcg) / sizeof(kYudiA730Hwcg[0]); ++i) gpuWr(kYudiA730Hwcg[i][0], kYudiA730Hwcg[i][1]);",
+            "        gpuWr(A740_RBBM_CLOCK_CNTL, 0x8aa8aa82);",
+            "    }",
+        ]),
+    ),
+    (
+        "    gpuWr64(A740_UCHE_GMEM_RANGE_MIN, 0x1000000);                    // a740 family: SZ_16M\n"
+        "    gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 3 * 0x100000 - 1);  // gmem 3 MiB",
+        "    /* SM8475 Adreno 730: mainline a6xx_gpu.c skips UCHE_GMEM_RANGE_MIN/MAX on adreno_is_a730(). */",
+    ),
+    (
+        "NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43050a01u, 3u << 20,",
+        "NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x07030002u, 2u << 20,",
+    ),
+    (
+        "step(info.chip_id == 0x43050a01u && info.gmem_bytes == (3u << 20) ? 0 : kIOReturnError);",
+        "step(info.chip_id == gDeviceInfo.chip_id && info.gmem_bytes == (2u << 20) ? 0 : kIOReturnError);",
+    ),
+    ("gColdConfig.chip_id = 0x43050a01;", "gColdConfig.chip_id = 0x07030002;"),
+    ("gVoteInputs.chip_id = 0x43050a01;", "gVoteInputs.chip_id = 0x07030002;"),
+    (
+        "constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};\nconstexpr unsigned kGpuTop = 8;",
+        "constexpr uint32_t kGpuMHz[12] = {0, 220, 317, 439, 515, 580, 645, 710, 765, 815, 862, 900};\nconstexpr unsigned kGpuTop = 11;",
+    ),
+    (
+        "for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}",
+        "for (unsigned l = 1; l <= kGpuTop; ++l) {if (l <= 8) native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}",
+    ),
+    (
+        "void setRow(unsigned slot, const char *text) {\n",
+        "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n",
+    ),
+    (
+        "    IOSleep(10000);\n    native_gpu_power_stage = 1;",
+        "    IOSleep(2000);\n    native_gpu_power_stage = 1;",
+    ),
+    (
+        "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+        "    accelerator->registerService();",
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "    accelerator->setProperty(\"model\", \"Adreno 730\");\n"
+        "    accelerator->setProperty(\"gpu-core-count\", 4, 32);\n"
+        "    IOService *gpuNode = new IOService;\n"
+        "    if (gpuNode && gpuNode->init()) {\n"
+        "        gpuNode->setName(\"sgx\");\n"
+        "        if (gpuNode->attach(attachParent)) attachParent = gpuNode;\n"
+        "    }\n"
+        "    const bool gpuNodeUp = (attachParent == gpuNode);\n"
+        "    OSSafeReleaseNULL(gpuNode);\n"
+        "#endif\n"
+        "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+        "    accelerator->registerService();\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "    if (gpuNodeUp) attachParent->registerService();\n"
+        "#endif",
+    ),
+    (
+        "    if (bootArg(\"gpu-metal\", 0) == 1) publishMetal();",
+        "    if (bootArg(\"gpu-metal\", 0) == 1) { publishMetal(); IOLog(\"[YUDI-GPU-METAL] st=%u kx=%x err=%x reg=%u\\n\", (unsigned)gMetalStage, (unsigned)gMetalKext, (unsigned)gMetalStatus, (unsigned)gMetalRegistered); }",
+    ),
+    (
+        "uint32_t gpuFsr() {",
+        "void gpuFaultLog() {\n"
+        "    static uint32_t lastFsr = 0xdeadbeefu;\n"
+        "    static uint64_t lastFar = 0;\n"
+        "    const uint32_t id1 = native_gpu_context.id1;\n"
+        "    if (!gSmmuMap || !id1) return;\n"
+        "    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000, bank0 = page << (((id1 >> 28) & 7) + 1);\n"
+        "    if (bank0 + 0x70 > kSmmuWindow) return;\n"
+        "    const volatile uint32_t *b = reinterpret_cast<const volatile uint32_t *>(gSmmuMap->getVirtualAddress() + bank0);\n"
+        "    const uint32_t fsr = b[0x58 / 4];\n"
+        "    const uint64_t far = (uint64_t(b[0x64 / 4]) << 32) | b[0x60 / 4];\n"
+        "    const uint32_t syn0 = b[0x68 / 4], syn1 = b[0x6c / 4];\n"
+        "    if ((fsr & 0x800001feu) && (fsr != lastFsr || far != lastFar)) {\n"
+        "        lastFsr = fsr; lastFar = far;\n"
+        "        IOLog(\"[YUDI-GPU-FAULT] fsr=0x%x far=0x%llx syn0=0x%x syn1=0x%x\\n\", fsr, (unsigned long long)far, syn0, syn1);\n"
+        "    }\n"
+        "}\n"
+        "uint32_t gpuFsr() {",
+    ),
+    (
+        "        setRow(4, row);\n        metalRows();",
+        "        gpuFaultLog();\n        setRow(4, row);\n        metalRows();",
+    ),
+    (
+        "    gpuWr(A740_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));\n"
+        "    gpuWr(A740_TPL1_NC_MODE_CNTL, 3u << 1);\n"
+        "    gpuWr(A740_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));\n"
+        "    for (uint32_t pipe = 1; pipe <= 2; ++pipe) {   // PIPE_BR, PIPE_BV\n"
+        "        gpuWr(A740_CP_APERTURE_CNTL_HOST, pipe << 12);\n"
+        "        gpuWr(A740_GRAS_NC_MODE_CNTL, 3u << 5);\n"
+        "    }\n"
+        "    gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE\n"
+        "    gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);\n"
+        "    gpuWr(A740_RBBM_NC_MODE_CNTL, 1);",
+        "    { uint32_t yHbb = uint32_t(bootArg(\"gpu-hbb\", 16));\n"
+        "      if (yHbb < 13 || yHbb > 17) yHbb = 16;\n"
+        "      uint32_t yChip = uint32_t(bootArg(\"gpu-chip-id\", 0x07030002));\n"
+        "      gDeviceInfo.highest_bank_bit = yHbb;\n"
+        "      gDeviceInfo.chip_id = yChip;\n"
+        "      const uint32_t hbbLo = (yHbb - 13u) & 3u, hbbHi = ((yHbb - 13u) >> 2) & 1u;\n"
+        "      IOLog(\"[YUDI-GPU-CFG] chip=0x%x hbb=%u lo=%u hi=%u\\n\", yChip, yHbb, hbbLo, hbbHi);\n"
+        "      gpuWr(A740_RB_NC_MODE_CNTL, (1u << 11) | (hbbHi << 10) | (1u << 4) | (hbbLo << 1));\n"
+        "      gpuWr(A740_TPL1_NC_MODE_CNTL, (hbbHi << 4) | (hbbLo << 1));\n"
+        "      gpuWr(A740_SP_NC_MODE_CNTL, (hbbHi << 10) | (2u << 4) | (hbbLo << 1));\n"
+        "      for (uint32_t pipe = 1; pipe <= 2; ++pipe) {\n"
+        "          gpuWr(A740_CP_APERTURE_CNTL_HOST, pipe << 12);\n"
+        "          gpuWr(A740_GRAS_NC_MODE_CNTL, hbbLo << 5);\n"
+        "      }\n"
+        "      gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);\n"
+        "      gpuWr(A740_UCHE_MODE_CNTL, hbbLo << 21);\n"
+        "      gpuWr(A740_RBBM_NC_MODE_CNTL, 1); }",
+    ),
+]
+
+BOOT_DIAG_EXPORT_C = """\
+#include <stdint.h>
+volatile uint32_t boot_diag_files = 0;
+volatile uint32_t boot_diag_alloc = 0;
+volatile uint32_t boot_diag_skipped = 0;
+volatile uint32_t boot_diag_errors = 0;
+uint64_t boot_diag_scan(uint64_t budget) { (void)budget; return 0; }
+int boot_diag_stream(int (*emit)(const void *, uint32_t, void *), void *ctx) { (void)emit; (void)ctx; return 0; }
+void boot_diag_shot_tick(unsigned sec) { (void)sec; }
+"""
+
+DIAG_STUBS_PY = """\
+#!/usr/bin/env python3
+\"\"\"Provide weak stubs for multi-line weak_import diagnostic counters in BootLog.c.\"\"\"
+import argparse, json, subprocess
+from pathlib import Path
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tree", default=".")
+    args, _ = ap.parse_known_args()
+    out = Path(args.tree).resolve() / "build" / "yudi-diag-stubs"
+    out.mkdir(parents=True, exist_ok=True)
+    src = out / "YudiDiagStubs.c"
+    obj = out / "YudiDiagStubs.o"
+    arc = out / "libYudiDiagStubs.a"
+    src.write_text(
+        "#include <stdint.h>\\n#include <stddef.h>\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_touch_trace_freeze(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void boot_cache_input_capture(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) int native_gpu_role_thread(void) { return 0; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) int nw_awdl_diag_rxcfg(void) { return 0; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) uint64_t *native_legacy_vsync_ring = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_stage = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_opens = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_messages = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_refused = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_sessions = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_in = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_out = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_dropped = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_errors = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_error_stage = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile int32_t vt_host_error_value = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_thermal_level_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_board_clock_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_video_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_wifi_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_bluetooth_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_adsp_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_battery_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_audio_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_sleep_probe(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) int boot_kthread_report_nth(const char *p, unsigned n, char *nm, unsigned ns, char *o, unsigned s) { (void)p;(void)n;(void)nm;(void)ns;(void)o;(void)s; return -1; }\\n"
+        "static volatile uint32_t yudi_apps_smmu_held;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) _Bool sm8550_apps_smmu_lock(void) { return __atomic_exchange_n(&yudi_apps_smmu_held, 1u, __ATOMIC_ACQUIRE) == 0; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sm8550_apps_smmu_unlock(void) { __atomic_store_n(&yudi_apps_smmu_held, 0u, __ATOMIC_RELEASE); }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) _Bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) { *reg = (*reg & ~clear) | set; __asm__ volatile(\\"dsb sy\\" ::: \\"memory\\"); return 1; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_battery_keyboard_attached(int on) { (void)on; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) int sheng_devauth_offline_token(const uint8_t *u, const uint8_t *c, uint8_t *t) { (void)u;(void)c;(void)t; return -1; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_thermal_level_tick(void) {}\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t sheng_thermal_pressure_level = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) unsigned sheng_wifi_tx_room(void) { return 32; }\\n",
+        encoding="utf-8",
+    )
+    rc_path = Path(args.tree).resolve() / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+    if rc_path.is_file():
+        rc = json.loads(rc_path.read_text().strip().rstrip(","))
+        cmd, cargs, idx = [], rc["arguments"], 0
+        while idx < len(cargs):
+            val = cargs[idx]
+            if val == rc["file"]:
+                cmd.append(str(src))
+            elif val in ("-o", "-MF", "-MT", "-MJ"):
+                if val == "-o":
+                    cmd += ["-o", str(obj)]
+                idx += 1
+            elif val == "-Xclang" and idx + 1 < len(cargs) and cargs[idx + 1].startswith("-W"):
+                idx += 1
+            elif not val.startswith("-W"):
+                cmd.append(val)
+            idx += 1
+        subprocess.check_call(cmd, cwd=rc["directory"])
+    else:
+        clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+        sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+        subprocess.check_call([clang, "-target", "arm64e-apple-ios27.0", "-mkernel", "-mbranch-protection=bti", "-isysroot", sdk, "-ffreestanding", "-fno-stack-protector", "-Os", "-c", str(src), "-o", str(obj)])
+    ar = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "ar"], text=True).strip()
+    arc.unlink(missing_ok=True)
+    subprocess.check_call([ar, "rcs", str(arc), str(obj)])
+    print(f"Built {arc}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+FEEDS_TOML = """\
+# xnu-12377 patch base (SM8550 GPU/Wi-Fi stay off on yudi; UFS 0x1d84000 + VROOTB01 + RamBlock enabled).
+[[source]]
+name = "sm8550"
+kind = "soc"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+"""
+
+BOARD_TOML = """\
+schema_version = 2
+
+[board]
+name = "yudi"
+soc = "SM8475"
+kit = "sheng"
+soc_source = "sm8550"
+os_profile = "macos-27.3-26C5035r"
+description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 with Adreno 730v3 Metal, SM8475 EPSS CpuFreq (4+3+1), NT36532 Touch, Buttons, Dual KTZ8866 Backlight, QcomDwc3 USB-C, Native Rotation, WCN6855 ath11k Wi-Fi"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "Adreno740", "AdrenoMetal", "VerifiedRoot"]
+
+[userdata]
+first_lba = 3413504
+last_lba = 61731834
+lba_bytes = 4096
+
+[kernel]
+defconfig = "yudi_macos27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "build-sheng-source-storage.py --policy-dir scripts/policies/macos-27.3-26C5035r",
+  "component:RamBlock",
+  "component:Adreno740",
+  "build-yudi-adreno730-kits.py",
+  "build-adreno740-accelerator.py",
+  "component:SoftwareAES",
+  "component:AppleKeyStoreState",
+  "build-yudi-legacy-display-27.py",
+  "build-yudi-diag-stubs.py"
+]
+"""
+
+DEFCONFIG_TXT = """\
+# Xiaomi Pad 6 Max 14 (yudi) XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+# Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/yudi-diag-stubs/libYudiDiagStubs.a"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_ADRENO=y
+CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
+"""
+
+
+def apply_replacements(path: Path, repls: list[tuple[str, str]], label: str) -> bool:
+    """Apply exact 1:1 replacements idempotently; returns True if modified."""
+    txt = path.read_text(encoding="utf-8")
+    changed = False
+    for old, new in repls:
+        if new in txt:
+            continue
+        if old not in txt:
+            raise AssertionError(f"{label} ({path}) missing anchor: {old[:120]!r}")
+        txt = txt.replace(old, new, 1)
+        changed = True
+    if changed:
+        path.write_text(txt, encoding="utf-8")
+    return changed
+
+
+def patch_gpu_sources(yudi_dev: Path, unixnu_dir: Path | None = None) -> None:
+    apply_replacements(yudi_dev / "package" / "GpuPowerBoard.h", GPU_POWER_BOARD_REPLS, "GpuPowerBoard.h")
+    apply_replacements(yudi_dev / "package" / "GpuPowerProbe.cpp", GPU_POWER_PROBE_REPLS, "GpuPowerProbe.cpp")
+    if unixnu_dir is not None:
+        vm_cpp = unixnu_dir / "drivers" / "Adreno740" / "NativeAdrenoVm.cpp"
+        if vm_cpp.is_file():
+            apply_replacements(
+                vm_cpp,
+                [(
+                    "static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}",
+                    "static bool maintainAll();\nstatic bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent && !maintainAll();}",
+                )],
+                "NativeAdrenoVm.cpp",
+            )
+
+
+def copy_tree_contents(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_dir():
+            shutil.copytree(item, target, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, target)
+
+
+def stage_device(
+    ws_root: Path,
+    yudi_lab: Path,
+    sheng_dir: Path,
+    unixnu_dir: Path,
+    linux_ath11k: Path | None,
+    build_ath11k: bool = True,
+    github_env: Path | None = None,
+) -> Path:
+    yudi_dev = ws_root / "yudi-device"
+    if yudi_dev.exists():
+        shutil.rmtree(yudi_dev)
+    for sub in (
+        "configs",
+        "scripts/policies/macos-27.3-26C5035r",
+        "package",
+        "patches/xnu-12377",
+        "drivers",
+        "firmware/novatek",
+    ):
+        (yudi_dev / sub).mkdir(parents=True, exist_ok=True)
+
+    copy_tree_contents(sheng_dir / "package", yudi_dev / "package")
+    copy_tree_contents(sheng_dir / "patches" / "xnu-12377", yudi_dev / "patches" / "xnu-12377")
+    (yudi_dev / "patches" / "xnu-12377" / "sheng-wifi-association-event.patch").unlink(missing_ok=True)
+    series = yudi_dev / "patches" / "xnu-12377" / "series"
+    if series.is_file():
+        lines = [ln for ln in series.read_text().splitlines() if "sheng-wifi-association-event.patch" not in ln]
+        series.write_text("\n".join(lines) + "\n")
+
+    for drv in ("ShengHidInput", "QcomDwc3"):
+        shutil.copytree(sheng_dir / "drivers" / drv, yudi_dev / "drivers" / drv, dirs_exist_ok=True)
+
+    pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
+    if pol_src.is_dir():
+        copy_tree_contents(pol_src, yudi_dev / "scripts" / "policies" / "macos-27.3-26C5035r")
+
+    for js in (
+        "legacy-display-26C5035r.json",
+        "software-aes-26C5035r.json",
+        "net-ether-26C5035r.json",
+        "hid-device-26C5035r.json",
+        "usb-xdci-26C5035r.json",
+        "usb-xhci-26C5035r.json",
+    ):
+        shutil.copy2(sheng_dir / "scripts" / js, yudi_dev / "scripts" / js)
+
+    pkg_src = yudi_lab / "package"
+    for pat in ("Yudi*.c", "Yudi*.cpp", "Yudi*.h"):
+        for f in pkg_src.glob(pat):
+            shutil.copy2(f, yudi_dev / "package" / f.name)
+    for extra in ("AksDiagExport.h", "FairPlayIdentity.cpp", "FairPlayIdentity.h", "BootWatchdogPolicy.c"):
+        shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
+
+    shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
+
+    for sc in ("build-yudi-legacy-display-27.py", "build-yudi-adreno730-kits.py", "build-yudi-ath11k.py"):
+        dst = yudi_dev / "scripts" / sc
+        shutil.copy2(yudi_lab / "scripts" / sc, dst)
+        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    shutil.copytree(yudi_lab / "scripts" / "yudi_patches", yudi_dev / "scripts" / "yudi_patches", dirs_exist_ok=True)
+
+    patch_gpu_sources(yudi_dev, unixnu_dir)
+
+    (yudi_dev / "package" / "BootDiagExport.c").write_text(BOOT_DIAG_EXPORT_C, encoding="utf-8")
+    diag_py = yudi_dev / "scripts" / "build-yudi-diag-stubs.py"
+    diag_py.write_text(DIAG_STUBS_PY, encoding="utf-8")
+    diag_py.chmod(diag_py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    (yudi_dev / "feeds.toml").write_text(FEEDS_TOML, encoding="utf-8")
+    (yudi_dev / "board.toml").write_text(BOARD_TOML, encoding="utf-8")
+    (yudi_dev / "configs" / "yudi_macos27_defconfig").write_text(DEFCONFIG_TXT, encoding="utf-8")
+
+    if build_ath11k:
+        assert linux_ath11k is not None, "--linux-ath11k required when building YudiAth11k"
+        ath_out = ws_root / "build-ath11k"
+        if ath_out.exists():
+            shutil.rmtree(ath_out)
+        subprocess.run(
+            [
+                sys.executable,
+                str(yudi_lab / "scripts" / "build-yudi-ath11k.py"),
+                "--linux", str(linux_ath11k),
+                "--shared", str(sheng_dir / "drivers" / "Ath12kWifi"),
+                "--output-dir", str(ath_out),
+            ],
+            check=True,
+        )
+        obj = ath_out / "YudiAth11k-linked.o"
+        inc = sheng_dir / "drivers" / "Ath12kWifi" / "include"
+        if github_env is not None:
+            with github_env.open("a", encoding="utf-8") as fh:
+                fh.write(f"YUDI_ATH11K_OBJ={obj}\n")
+                fh.write(f"YUDI_ATH12K_INC={inc}\n")
+        print(f"Built YudiAth11k: {obj}")
+
+    print(f"Staged yudi-device cleanly at {yudi_dev}")
+    return yudi_dev
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--ws-root", type=Path, default=Path.cwd())
+    ap.add_argument("--yudi-lab", type=Path, default=None)
+    ap.add_argument("--sheng", type=Path, default=None)
+    ap.add_argument("--unixnu", type=Path, default=None)
+    ap.add_argument("--linux-ath11k", type=Path, default=None)
+    ap.add_argument("--skip-ath11k", action="store_true")
+    args = ap.parse_args()
+
+    ws = args.ws_root.resolve()
+    gh_env_str = os.environ.get("GITHUB_ENV")
+    stage_device(
+        ws_root=ws,
+        yudi_lab=(args.yudi_lab or ws / "yudi-port-lab").resolve(),
+        sheng_dir=(args.sheng or ws / "UniXNU-sheng").resolve(),
+        unixnu_dir=(args.unixnu or ws / "UniXNU").resolve(),
+        linux_ath11k=(args.linux_ath11k or ws / "linux-ath11k").resolve() if not args.skip_ath11k else None,
+        build_ath11k=not args.skip_ath11k,
+        github_env=Path(gh_env_str) if gh_env_str else None,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Apply SM8475 (Xiaomi Pad 6 Max 14 / yudi) patches idempotently to a UniXNU tree.
+
+Single source of truth shared by both GitHub-hosted (`build-yudi-xnu-oss.yml`)
+and self-hosted M1 Pro (`build-yudi-selfhosted.yml`) workflows.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+
+USB_NCM_ROOTS = (
+    '"com.apple.driver.AppleUSBDeviceMux", '
+    '"com.apple.driver.usb.networking", '
+    '"com.apple.driver.AppleUSBDeviceNCM", '
+    '"com.apple.driver.usb.cdc", '
+    '"com.apple.driver.usb.cdc.ncm", '
+    '"com.apple.driver.usb.cdc.ecm", '
+    '"com.apple.driver.usb.ethernet.asix", '
+    '"com.apple.driver.usb.realtek8153patcher",'
+)
+
+SMBFS_ROOTS = (
+    '"com.apple.kec.Compression", '
+    '"com.apple.kext.triggers", '
+    '"com.apple.filesystems.smbfs",'
+)
+
+A730_HWCG_REPLS = [
+    ("{0x000b4,0x22022222},", "{0x000b4,0x02022222},"),
+    ("{0x000bc,0x003cf3cf},", "{0x000bc,0x0000f3cf},"),
+    ("{0x000c8,0x22222222},", "{0x000c8,0x22220222},"),
+    ("{0x00110,0x00000444},", "{0x00110,0x00000004},"),
+    ("{0x0010f,0x00000222},", "{0x0010f,0x00000002},"),
+    ("{0x00111,0x00222222},", "{0x00111,0x00002222},"),
+    ("{0x00109,0x00000000},", "{0x00109,0x00004000},"),
+    ("{0x00112,0x00000000},", "{0x00112,0x00002222},"),
+    ("{0x00260,0x00000222},", "{0x00260,0x00000223},"),
+]
+
+SHENG_GMU_REPLS = [
+    (
+        '#include "ShengGmuSource.h"',
+        '#include "ShengGmuSource.h"\nextern void IOLog(const char *format, ...);',
+    ),
+    (
+        "if(now-start>=10000)return ShengGmuTimeout;",
+        "if(now-start>=100000)return ShengGmuTimeout;",
+    ),
+    (
+        "    r->phase=1;uint32_t value;",
+        '    IOLog("[YUDI-GMU] p1 check\\n");\n    r->phase=1;uint32_t value;',
+    ),
+    (
+        "    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {",
+        '    IOLog("[YUDI-GMU] p2 rsc/pdc\\n");\n    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {\n        if(i==17)IOLog("[YUDI-GMU] p2 pdc\\n");',
+    ),
+    (
+        "    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||",
+        '    IOLog("[YUDI-GMU] p2 fal/tcm\\n");\n    if(core_write(d,REG_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1,r) ||',
+    ),
+    ("    r->phase=3;", '    IOLog("[YUDI-GMU] p3 fw load\\n");\n    r->phase=3;'),
+    ("    r->phase=4;", '    IOLog("[YUDI-GMU] p4 cfg\\n");\n    r->phase=4;'),
+    (
+        "    for(unsigned i=0;i<4;++i)if(write32(d,ShengGmuGpu,(REG_GBIF_QSB_SIDE0+i)*4,0x71620,r)) {status=ShengGmuIoError;goto failed;}",
+        '    IOLog("[YUDI-GMU] p4 gbif_halt=0\\n");\n    if(write32(d,ShengGmuGpu,0x3c45u*4,0,r) || d->io.barrier(d->io.cookie) || read32(d,ShengGmuGpu,0x3c45u*4,&value,r) || value) {status=ShengGmuIoError;goto failed;}',
+    ),
+    (
+        "    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}",
+        '    IOLog("[YUDI-GMU] p5 reset=0\\n");\n    if(core_write(d,REG_GMU_CM3_SYSRESET,0,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}',
+    ),
+    (
+        "    r->firmware_ready_observed=1;",
+        '    IOLog("[YUDI-GMU] p5 fwok=0x%x\\n", r->firmware_init_result);\n    r->firmware_ready_observed=1;',
+    ),
+    (
+        "    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;",
+        '    IOLog("[YUDI-GMU] p6 hfiok=0x%x\\n", r->hfi_status);\n    r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;',
+    ),
+]
+
+
+def patch_profile_toml(unixnu: Path) -> bool:
+    prof = unixnu / "profiles" / "os" / "macos-27.3-26C5035r" / "profile.toml"
+    txt = prof.read_text(encoding="utf-8")
+    changed = False
+
+    mux_anchor = '"com.apple.driver.AppleUSBDeviceMux",'
+    assert mux_anchor in txt, f"{prof} missing AppleUSBDeviceMux root"
+    if '"com.apple.driver.AppleUSBDeviceNCM"' not in txt:
+        txt = txt.replace(mux_anchor, USB_NCM_ROOTS, 1)
+        changed = True
+
+    lifs_anchor = '"com.apple.filesystems.lifs",'
+    if lifs_anchor in txt and '"com.apple.filesystems.smbfs"' not in txt:
+        txt = txt.replace(lifs_anchor, f"{lifs_anchor} {SMBFS_ROOTS}", 1)
+        changed = True
+
+    if changed:
+        prof.write_text(txt, encoding="utf-8")
+        print(f"Patched {prof} (USB NCM/Ethernet + smbfs prelink roots)")
+    return changed
+
+
+def patch_native_ufs_and_smmu(unixnu: Path) -> None:
+    ufs_files = list(unixnu.rglob("NativeUfs.cpp"))
+    smmu_files = list(unixnu.rglob("SmmuTakeover.h"))
+    assert ufs_files and smmu_files, f"ShengUfs not found under {unixnu}"
+
+    for native_ufs in ufs_files:
+        txt = native_ufs.read_text(encoding="utf-8")
+        if "gDpuAttrs" in txt:
+            continue
+        txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
+        txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")
+        assert "const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255)" in txt
+        txt = txt.replace(
+            "const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255)",
+            "const unsigned groups = (idr0 & 255) > 120 ? 120 : (idr0 & 255)",
+            1,
+        )
+        assert "((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)" in txt
+        txt = txt.replace(
+            "((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)",
+            "((smr ^ (0x2800U + 2 * k)) & 0x7fff & ~mask)",
+            1,
+        )
+        assert "static uintptr_t gDpuLiveCb;" in txt
+        txt = txt.replace(
+            "static uintptr_t gDpuLiveCb;",
+            "static uintptr_t gDpuLiveCb;\nstatic uint64_t gDpuAttrs = (1ULL << 10) | (1ULL << 6);",
+            1,
+        )
+        old_en_attrs = (
+            "  // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.\n"
+            "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);"
+        )
+        assert old_en_attrs in txt
+        txt = txt.replace(
+            old_en_attrs,
+            '  uint32_t dpuCoh = 0;\n'
+            '  PE_parse_boot_argn ("dpu-coherent", &dpuCoh, sizeof (dpuCoh));\n'
+            '  const uint64_t attrs = dpuCoh ? ((1ULL << 10) | (3ULL << 8) | (1ULL << 6)) : ((1ULL << 10) | (1ULL << 6));\n'
+            '  gDpuAttrs = attrs;',
+            1,
+        )
+        old_mair = "  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable"
+        assert old_mair in txt
+        txt = txt.replace(
+            old_mair,
+            "  write32 (cb, 0x38, dpuCoh ? 0xff : 0x44);           // MAIR attribute 0: NC or WB-RWA (dpu-coherent=1)",
+            1,
+        )
+        v1 = "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);\n  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {"
+        v2 = "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);\n  for (unsigned i = 0; i < count; ++i) {"
+        if v1 in txt:
+            txt = txt.replace(v1, "  const uint64_t attrs = gDpuAttrs;\n  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {", 1)
+        elif v2 in txt:
+            txt = txt.replace(v2, "  const uint64_t attrs = gDpuAttrs;\n  for (unsigned i = 0; i < count; ++i) {", 1)
+        else:
+            raise AssertionError(f"{native_ufs} missing native_ufs_dpu_map attrs")
+        native_ufs.write_text(txt, encoding="utf-8")
+        print(f"Patched {native_ufs}")
+
+    for smmu_h in smmu_files:
+        stxt = smmu_h.read_text(encoding="utf-8")
+        ntxt = stxt.replace("if (count > 128) count = 128;", "if (count > 120) count = 120;").replace(
+            "p.bank = banks - 1 - bankFromTop;",
+            "p.bank = (banks > 28) ? (20 + bankFromTop) : (banks - 1 - bankFromTop);",
+        )
+        if ntxt != stxt:
+            smmu_h.write_text(ntxt, encoding="utf-8")
+            print(f"Patched {smmu_h}")
+
+
+def patch_adreno_and_gmu(unixnu: Path) -> None:
+    for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
+        htxt = hwinit.read_text(encoding="utf-8")
+        ntxt = htxt
+        for old, new in A730_HWCG_REPLS:
+            ntxt = ntxt.replace(old, new)
+        if ntxt != htxt:
+            hwinit.write_text(ntxt, encoding="utf-8")
+            print(f"Patched {hwinit}")
+
+    gmu_files = list(unixnu.rglob("ShengGmu.c"))
+    assert gmu_files, f"ShengGmu.c not found under {unixnu}"
+    for gmu_c in gmu_files:
+        gtxt = gmu_c.read_text(encoding="utf-8")
+        if "[YUDI-GMU]" in gtxt:
+            continue
+        for old, new in SHENG_GMU_REPLS:
+            assert old in gtxt, f"{gmu_c} missing: {old}"
+            gtxt = gtxt.replace(old, new, 1)
+        gmu_c.write_text(gtxt, encoding="utf-8")
+        print(f"Patched {gmu_c}")
+
+    for gmu_ctx in unixnu.rglob("NativeAdrenoGmuContext.cpp"):
+        ctxt = gmu_ctx.read_text(encoding="utf-8")
+        old = "        const ArmSmmu4KStream route{slot,sid};\n        status=smmu_.attach(&route,1);"
+        new = "        const ArmSmmu4KStream route[2]={{slot,sid},{slot+1,uint16_t(sid|0x400u)}};\n        status=smmu_.attach(route,2);"
+        if old in ctxt:
+            gmu_ctx.write_text(ctxt.replace(old, new, 1), encoding="utf-8")
+            print(f"Patched {gmu_ctx}")
+
+    for gpu_ctx in unixnu.rglob("NativeAdrenoGpuContext.cpp"):
+        ctxt = gpu_ctx.read_text(encoding="utf-8")
+        old = "        const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};\n        status=smmu_.attach(routes,2);"
+        new = "        const ArmSmmu4KStream routes[4]={{slots[0],sids[0]},{slots[1],sids[1]},{slots[0]+4,uint16_t(sids[0]|0x400u)},{slots[1]+4,uint16_t(sids[1]|0x400u)}};\n        status=smmu_.attach(routes,4);"
+        if old in ctxt:
+            gpu_ctx.write_text(ctxt.replace(old, new, 1), encoding="utf-8")
+            print(f"Patched {gpu_ctx}")
+
+
+def patch_bootstrap_and_sectalign(unixnu: Path) -> None:
+    for bp in (
+        unixnu / "patches" / "xnu-12377" / "native-4k-bootstrap-capacity.patch",
+        unixnu / "patches" / "xnu" / "native-4k-bootstrap-capacity.patch",
+    ):
+        if bp.is_file():
+            btxt = bp.read_text(encoding="utf-8")
+            if "ARM_PGBYTES * 16" in btxt:
+                bp.write_text(btxt.replace("ARM_PGBYTES * 16", "ARM_PGBYTES * 32"), encoding="utf-8")
+                print(f"Patched {bp}: 16 -> 32 pages")
+
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        for pmap_h in out_dir.rglob("osfmk/arm/pmap/pmap.h"):
+            ptxt = pmap_h.read_text(encoding="utf-8")
+            if "ARM_PGBYTES * 16" in ptxt:
+                pmap_h.write_text(ptxt.replace("ARM_PGBYTES * 16", "ARM_PGBYTES * 32"), encoding="utf-8")
+                print(f"Patched cached {pmap_h}: 16 -> 32 pages")
+
+    bx_candidates = [unixnu / "scripts" / "build-xnu-4k-baseline.sh"]
+    if out_dir.is_dir():
+        bx_candidates.extend(out_dir.rglob("build-xnu-4k-baseline.sh"))
+    anchor = '  EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=$KERNEL_EXTRA_ARCHIVES")'
+    fix = (
+        '  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES '
+        '-Wl,-sectalign,__TEXT,__copyio_vectors,0x8 -Wl,-sectalign,__TEXT,__fips_hmacs,0x8"\n'
+        + anchor
+    )
+    for bx in bx_candidates:
+        if bx.is_file():
+            btxt = bx.read_text(encoding="utf-8")
+            if anchor in btxt and "__copyio_vectors,0x8" not in btxt:
+                bx.write_text(btxt.replace(anchor, fix, 1), encoding="utf-8")
+                print(f"Patched {bx}: 8-byte sectalign")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--unixnu", type=Path, default=Path.cwd())
+    ap.add_argument("--mode", choices=("pre-fetch", "post-fetch", "all"), default="all")
+    args = ap.parse_args()
+    unixnu = args.unixnu.resolve()
+
+    if args.mode in ("pre-fetch", "all"):
+        patch_profile_toml(unixnu)
+    if args.mode in ("post-fetch", "all"):
+        patch_native_ufs_and_smmu(unixnu)
+        patch_adreno_and_gmu(unixnu)
+        patch_bootstrap_and_sectalign(unixnu)
+    print(f"SM8475 UniXNU patches ({args.mode}) complete.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
