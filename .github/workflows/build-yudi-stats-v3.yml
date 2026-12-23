@@ -8,10 +8,8 @@ permissions:
 
 jobs:
   build-yudistats-v3:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
       - name: Compile YudiStats v3.0 (arm64 macOS 15+)
