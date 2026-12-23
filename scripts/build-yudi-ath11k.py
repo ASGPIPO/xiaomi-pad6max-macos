@@ -143,12 +143,9 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     )
     # Linux v7.0 ath11k implements .bss_info_changed (NOT .link_info_changed or .vif_cfg_changed,
     # which are ath12k MLO-only ops and NULL in ath11k_ops -> EL1 NULL jump panic on join!).
-    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved
-    # inside nw_sta.c, while packing nw_wifi_bss_get() into sizeof(o->ie) (384 B) on EXACT TLV
-    # boundaries prioritizing non-vendor IEs (SSID/RSN/Country/HT/VHT/HE) + WPA1/WMM vendor OUI
-    # (00:50:f2) so CoreWLAN/airportd never sees a truncated RSN or malformed TLV AND callers with
-    # struct nw_bss_info on their kernel stack never overflow!
-    sta = sta.replace('#define IE_MAX 384', '#define IE_MAX 1024')
+    # Keep IE_MAX=384 matching upstream Ath12kWifi (raising IE_MAX to 1024 caused ath11k
+    # WCN6855 to negotiate 80MHz VHT peer_assoc where EAPOL/multicast worked but DHCP TX/RX
+    # received 0 replies on stage51-v7), while keeping yudi_copy_bss_ies() TLV-safe bounds check.
     ie_packer = (
         'static void yudi_copy_bss_ies(u8 *dst, u16 cap, const u8 *src, u16 slen, u16 *out_len) {\n'
         '    if (slen <= cap) { memcpy(dst, src, slen); *out_len = slen; return; }\n'
