@@ -478,9 +478,16 @@ probe_txt = probe_txt.replace(
 # Pull SM8475 ShengSleep.o strongly out of libYudiLegacyDisplay.a (avoid weak_import skipping archive member).
 require('extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));' in probe_txt,
         'LegacyDisplayProbe.cpp missing sheng_sleep_probe weak_import declaration')
+require('if (sheng_sleep_probe) sheng_sleep_probe();' in probe_txt,
+        'LegacyDisplayProbe.cpp missing sheng_sleep_probe call')
 probe_txt = probe_txt.replace(
     'extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));',
     'extern "C" void sheng_sleep_probe(void);',
+    1,
+)
+probe_txt = probe_txt.replace(
+    'if (sheng_sleep_probe) sheng_sleep_probe();',
+    'sheng_sleep_probe();',
     1,
 )
 probe_src.write_text(probe_txt)
