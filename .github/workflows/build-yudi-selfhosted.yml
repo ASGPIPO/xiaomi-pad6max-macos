@@ -79,8 +79,37 @@ jobs:
               echo "ALL_PROXY=$ALL_P" >> "$GITHUB_ENV"
             fi
           else
-            echo "Testing direct GitHub connectivity..."
-            curl -sf --max-time 10 https://api.github.com/zen && echo " (direct OK)" || echo "WARN: direct zen failed"
+            echo "No system proxy detected. Testing direct github.com connectivity..."
+            if curl -sf --max-time 8 -I https://github.com >/dev/null 2>&1; then
+              echo "Direct github.com OK!"
+              echo "GH_MIRROR=" >> "$GITHUB_ENV"
+              git config --global --unset-all url.https://gh-proxy.org/https://github.com/.insteadOf 2>/dev/null || true
+            else
+              echo "Direct github.com timed out; probing fast GitHub mirrors (no proxy needed)..."
+              FOUND_MIRROR=""
+              for m in \
+                "https://gh-proxy.org/" \
+                "https://ghfast.top/" \
+                "https://hk.gh-proxy.com/" \
+                "https://ghproxy.net/" \
+                "https://mirror.ghproxy.com/"; do
+                if curl -sf --max-time 8 -I "${m}https://github.com/torvalds/linux/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+                  FOUND_MIRROR="$m"
+                  echo "Verified fast GitHub mirror: $FOUND_MIRROR"
+                  break
+                fi
+              done
+              if [ -n "$FOUND_MIRROR" ]; then
+                echo "GH_MIRROR=$FOUND_MIRROR" >> "$GITHUB_ENV"
+                export GH_MIRROR="$FOUND_MIRROR"
+                # Rewrite all git clones/submodules/unixnu-fetch transparently through verified mirror
+                git config --global --remove-section "url.${FOUND_MIRROR}https://github.com/" 2>/dev/null || true
+                git config --global "url.${FOUND_MIRROR}https://github.com/.insteadOf" "https://github.com/"
+              else
+                echo "WARN: No mirror responded; proceeding direct"
+                echo "GH_MIRROR=" >> "$GITHUB_ENV"
+              fi
+            fi
           fi
 
           # Auto-detect Xcode
@@ -141,7 +170,7 @@ jobs:
                   break
           PY
           )
-                curl -fsSL "$PY_URL" -o /tmp/py312.tar.gz
+                curl -fsSL "${GH_MIRROR:-}${PY_URL}" -o /tmp/py312.tar.gz
                 rm -rf "$TOOLS/python"
                 tar -xzf /tmp/py312.tar.gz -C "$TOOLS"
                 rm -f /tmp/py312.tar.gz
@@ -154,7 +183,7 @@ jobs:
             if ! command -v cmake >/dev/null 2>&1; then
               if [ ! -x "$TOOLS/cmake/CMake.app/Contents/bin/cmake" ]; then
                 echo "Installing CMake 3.31.6..."
-                curl -fsSL "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" -o /tmp/cmake.tar.gz
+                curl -fsSL "${GH_MIRROR:-}https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" -o /tmp/cmake.tar.gz
                 rm -rf "$TOOLS/cmake" && mkdir -p "$TOOLS/cmake"
                 tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C "$TOOLS/cmake"
                 rm -f /tmp/cmake.tar.gz
@@ -165,7 +194,7 @@ jobs:
             # 3. Ninja (official macOS binary)
             if ! command -v ninja >/dev/null 2>&1; then
               echo "Installing Ninja 1.12.1..."
-              curl -fsSL "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" -o /tmp/ninja.zip
+              curl -fsSL "${GH_MIRROR:-}https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" -o /tmp/ninja.zip
               unzip -qo /tmp/ninja.zip -d "$TOOLS/bin"
               chmod +x "$TOOLS/bin/ninja"
               rm -f /tmp/ninja.zip
@@ -190,8 +219,8 @@ jobs:
           raise SystemExit("No LLVM macOS-ARM64 release asset found")
           PY
           )
-              echo "Downloading $LLVM_URL"
-              curl -fsSL "$LLVM_URL" -o /tmp/llvm.tar.xz
+              echo "Downloading ${GH_MIRROR:-}$LLVM_URL"
+              curl -fsSL "${GH_MIRROR:-}$LLVM_URL" -o /tmp/llvm.tar.xz
               rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
               tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
               rm -f /tmp/llvm.tar.xz
