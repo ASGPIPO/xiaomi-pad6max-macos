@@ -1,0 +1,52 @@
+name: YudiPadControl
+options:
+  bundleIdPrefix: com.yudi
+  deploymentTarget:
+    macOS: "26.0"
+settings:
+  base:
+    ARCHS: arm64
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: YES
+    ENABLE_HARDENED_RUNTIME: NO
+    SWIFT_VERSION: "5.9"
+
+targets:
+  YudiPadControl:
+    type: application
+    platform: macOS
+    sources:
+      - path: YudiPadControlApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yudi.padcontrol
+        PRODUCT_NAME: YudiPadControl
+        INFOPLIST_KEY_CFBundleDisplayName: Yudi Pad 控制
+        INFOPLIST_KEY_LSUIElement: YES
+        ENABLE_APP_SANDBOX: YES
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: YudiPadControlWidget
+        embed: true
+
+  YudiPadControlWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: YudiPadControlWidget.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yudi.padcontrol.widget
+        PRODUCT_NAME: YudiPadControlWidget
+        INFOPLIST_KEY_CFBundleDisplayName: 重力翻转
+        INFOPLIST_KEY_NSExtension_NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        ENABLE_APP_SANDBOX: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+    info:
+      path: WidgetInfo.plist
+      properties:
+        CFBundleDisplayName: 重力翻转
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

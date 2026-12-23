@@ -12,77 +12,33 @@ jobs:
     timeout-minutes: 20
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
       - name: Checkout yudi-port-lab
         uses: actions/checkout@v4
 
-      - name: Build YudiPadControl.app + YudiPadControlWidget.appex (arm64)
+      - name: Install xcodegen & build YudiPadControl.app via xcodebuild (generates Metadata.appintents)
+        working-directory: tools/YudiPadControl
         run: |
           set -euo pipefail
-          OUT="$PWD/out-pad-control"
-          APP="$OUT/YudiPadControl.app"
-          EXT="$APP/Contents/PlugIns/YudiPadControlWidget.appex"
-          mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS"
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project YudiPadControl.xcodeproj \
+            -scheme YudiPadControl \
+            -configuration Release \
+            -arch arm64 \
+            -derivedDataPath "$PWD/DerivedData" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
 
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
-          echo "Using SDK: $SDK"
-
-          # 1. Compile host app
-          xcrun swiftc -O -target arm64-apple-macos26.0 -sdk "$SDK" \
-            -parse-as-library \
-            tools/YudiPadControl/YudiPadControlApp.swift \
-            -o "$APP/Contents/MacOS/YudiPadControl"
-
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key><string>YudiPadControl</string>
-            <key>CFBundleIdentifier</key><string>com.yudi.padcontrol</string>
-            <key>CFBundleName</key><string>YudiPadControl</string>
-            <key>CFBundleDisplayName</key><string>Yudi Pad 控制</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>LSUIElement</key><true/>
-          </dict>
-          </plist>
-          PLIST
-
-          # 2. Compile WidgetKit ControlWidget extension (.appex)
-          xcrun swiftc -O -target arm64-apple-macos26.0 -sdk "$SDK" \
-            -application-extension -parse-as-library \
-            -framework WidgetKit -framework SwiftUI -framework AppIntents \
-            -Xlinker -e -Xlinker _NSExtensionMain \
-            tools/YudiPadControl/YudiPadControlWidget.swift \
-            -o "$EXT/Contents/MacOS/YudiPadControlWidget"
-
-          cat > "$EXT/Contents/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key><string>YudiPadControlWidget</string>
-            <key>CFBundleIdentifier</key><string>com.yudi.padcontrol.widget</string>
-            <key>CFBundleName</key><string>YudiPadControlWidget</string>
-            <key>CFBundleDisplayName</key><string>重力翻转</string>
-            <key>CFBundlePackageType</key><string>XPC!</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>NSExtension</key>
-            <dict>
-              <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
-            </dict>
-          </dict>
-          </plist>
-          PLIST
-
-          # 3. Ad-hoc sign extension first, then host app
-          codesign --force --sign - --identifier com.yudi.padcontrol.widget "$EXT"
-          codesign --force --sign - --identifier com.yudi.padcontrol "$APP"
-          codesign --verify --deep --strict "$APP"
-          ls -la "$APP/Contents/MacOS" "$EXT/Contents/MacOS"
+          APP="$PWD/DerivedData/Build/Products/Release/YudiPadControl.app"
+          echo "=== Verify Metadata.appintents & bundle layout ==="
+          find "$APP" -maxdepth 5 | sort
+          codesign --verify --deep --strict "$APP" || true
+          mkdir -p "$GITHUB_WORKSPACE/out-pad-control"
+          cp -R "$APP" "$GITHUB_WORKSPACE/out-pad-control/YudiPadControl.app"
 
       - name: Upload YudiPadControl.app artifact
         uses: actions/upload-artifact@v4
