@@ -141,7 +141,7 @@ jobs:
           cp -r yudi-port-lab/drivers/YudiAth11k yudi-device/drivers/
           git -C UniXNU-sheng submodule update --init --depth 1 drivers/Ath12kWifi
           if [ ! -d linux-ath11k/.git ]; then
-            git clone --depth 1 --branch v6.14 https://github.com/torvalds/linux.git linux-ath11k
+            git clone --depth 1 --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
           fi
           python3 yudi-port-lab/scripts/build-yudi-ath11k.py \
             --linux "$PWD/linux-ath11k" \
