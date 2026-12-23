@@ -33,3 +33,10 @@ To conserve cloud build quota, all kernel-level upgrades below are pre-audited a
    - `QcaBluetooth`: add WCN6855 (`hpbtfw21.tlv` / `hpnv21.bin`) loader on `qupv3_se20_4uart @ 0x894000`, GPIOs `79/81/82`.
    - `DPU 8.0 VBlank`: use SM8475 DPU 8.0 (`0x80050000`) `INTF_1`/`INTF_2` (`0x0ae36000`/`0x0ae37000`) IRQ registers instead of SM8550 DPU 9.0 offsets.
    - `AppleKeyStore`: fix `offline-key-events=1` early `OSMetaClass` conflict and keep `aks-sls=0` on macOS.
+5. **Kernel-Level Pure System (`unixnu-absentd` VFS Overlay Blocklist)**
+   - Redirect non-essential ad, telemetry, AI-indexing, and OTA daemons directly to `/private/var/ngpu/bin/unixnu-absentd` in the kernel VFS layer so they consume zero CPU/RAM/disk from millisecond 0 of boot:
+     - Ads & Telemetry: `promotedcontentd`, `adprivacyd`, `analyticsd`, `SubmitDiagInfo`, `PerfPowerServices`, `wifianalyticsd`, `audioanalyticsd`, `geoanalyticsd`, `inputanalyticsd`, `symptomsd-diag`, `spindump`, `spindump_agent`
+     - AI / Indexing / OTA / HomeKit bloat: `mobileassetd`, `softwareupdated`, `triald`, `triald_system`, `intelligencetaskd`, `intelligenceflowd`, `intelligencecontextd`, `hybridsearchd`, `biomesyncd`, `homed`, `siriinferenced`, `siriactionsd`, `siriknowledged`
+6. **ADSP QSH Light Sensor & Gravity Auto-Rotation (`ControlWidget`)**
+   - Pair `ShengFastRpc.cpp` (`sensors` PD bring-up) with `QcomQshAls.h` (`ambient_light` + `accel` SUID) and `NativeLegacyDisplay` rotated-layer `verify_swap` support.
+   - Expose native macOS 27 Control Center `ControlWidget` toggle ("重力翻转开关") inside Control Center ("编辑控制").

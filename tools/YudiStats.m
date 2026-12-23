@@ -76,8 +76,6 @@
 
 @interface YudiStatsApp : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *statusItem;
-@property (strong) NSStatusItem *flipItem;
-@property (strong) NSStatusItem *kbdItem;
 @property (strong) YudiBarView *barView;
 @property (strong) NSMenuItem *detailItem;
 @property (strong) NSMenuItem *ipItem;
@@ -170,49 +168,16 @@ static NSString *fmt_net(double bps) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    // 1. Direct visible top-bar button: ⌨️ Pad Virtual Keyboard (one tap)
-    self.kbdItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.kbdItem.button.title = @"⌨️";
-    self.kbdItem.button.toolTip = @"Pad 虚拟键盘（点击呼出 / 收起）";
-    self.kbdItem.button.target = self;
-    self.kbdItem.button.action = @selector(toggleVirtualKeyboard:);
-
-    // 2. Direct visible top-bar button: 🔄 Flip Pad Mode (one tap 0° ↔ 90°)
-    self.flipItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.flipItem.button.title = @"🔄";
-    self.flipItem.button.toolTip = @"翻转 Pad 模式（点击切换横屏 ↔ 竖屏）";
-    self.flipItem.button.target = self;
-    self.flipItem.button.action = @selector(togglePortraitPadMode:);
-
-    // 3. Compact 2-row hardware stats bar (CPU | RAM | SSD | Up/Down)
+    // Clean 2-row hardware stats bar ONLY (CPU | RAM | SSD | Up/Down)
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:182.0];
     self.barView = [[YudiBarView alloc] initWithFrame:NSMakeRect(0, 0, 182, 22)];
     [self.statusItem.button addSubview:self.barView];
 
     NSMenu *menu = [[NSMenu alloc] init];
-    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.2 (NativeMetal)" action:nil keyEquivalent:@""];
+    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.4 (NativeMetal)" action:nil keyEquivalent:@""];
     self.ipItem = [[NSMenuItem alloc] initWithTitle:@"Wi-Fi IP: ..." action:nil keyEquivalent:@""];
     [menu addItem:self.detailItem];
     [menu addItem:self.ipItem];
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *vk = [[NSMenuItem alloc] initWithTitle:@"⌨️ Pad 虚拟键盘（呼出 / 收起）" action:@selector(toggleVirtualKeyboard:) keyEquivalent:@"k"];
-    vk.target = self;
-    [menu addItem:vk];
-
-    NSMenuItem *flip = [[NSMenuItem alloc] initWithTitle:@"🔄 翻转 Pad 模式（横屏 ↔ 竖屏）" action:@selector(togglePortraitPadMode:) keyEquivalent:@"r"];
-    flip.target = self;
-    [menu addItem:flip];
-
-    NSMenuItem *rotSub = [[NSMenuItem alloc] initWithTitle:@"📐 指定旋转角度" action:nil keyEquivalent:@""];
-    NSMenu *rotMenu = [[NSMenu alloc] init];
-    NSMenuItem *r0 = [[NSMenuItem alloc] initWithTitle:@"0° 标准横屏" action:@selector(rotateTo0:) keyEquivalent:@""]; r0.target = self; [rotMenu addItem:r0];
-    NSMenuItem *r90 = [[NSMenuItem alloc] initWithTitle:@"90° 竖屏（Pad 模式）" action:@selector(rotateTo90:) keyEquivalent:@""]; r90.target = self; [rotMenu addItem:r90];
-    NSMenuItem *r180 = [[NSMenuItem alloc] initWithTitle:@"180° 倒置横屏" action:@selector(rotateTo180:) keyEquivalent:@""]; r180.target = self; [rotMenu addItem:r180];
-    NSMenuItem *r270 = [[NSMenuItem alloc] initWithTitle:@"270° 反向竖屏" action:@selector(rotateTo270:) keyEquivalent:@""]; r270.target = self; [rotMenu addItem:r270];
-    rotSub.submenu = rotMenu;
-    [menu addItem:rotSub];
-
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 YudiStats" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
