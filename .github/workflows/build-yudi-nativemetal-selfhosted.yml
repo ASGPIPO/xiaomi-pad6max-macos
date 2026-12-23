@@ -193,6 +193,37 @@ jobs:
 
           python3 yudi-port-lab/scripts/apply_yudi_nativemetal_a730_patches.py
 
+          # Fast-seed Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d from ci-artifacts bundle (chromium.googlesource.com is blocked in CN)
+          MESA_DIR="UniXNU/.cache/mesa-work"
+          MESA_SHA="85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+          if [ "$(git -C "$MESA_DIR" rev-parse HEAD 2>/dev/null || true)" != "$MESA_SHA" ]; then
+            echo "Fast-seeding $MESA_DIR from mesa-85fda3b3.bundle..."
+            BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/mesa-85fda3b3.bundle"
+            rm -f /tmp/mesa-85fda3b3.bundle
+            for m in "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/" ""; do
+              echo "  GET ${m}${BUNDLE_URL}"
+              if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 20000 "${m}${BUNDLE_URL}" -o /tmp/mesa-85fda3b3.bundle; then
+                break
+              fi
+              rm -f /tmp/mesa-85fda3b3.bundle
+            done
+            if [ -s /tmp/mesa-85fda3b3.bundle ]; then
+              rm -rf "$MESA_DIR"
+              mkdir -p "$(dirname "$MESA_DIR")"
+              git clone /tmp/mesa-85fda3b3.bundle "$MESA_DIR"
+              git -C "$MESA_DIR" checkout --detach "$MESA_SHA"
+              rm -f /tmp/mesa-85fda3b3.bundle
+              echo "Seeded $MESA_DIR @ $(git -C "$MESA_DIR" rev-parse --short HEAD)"
+            fi
+          fi
+          # Reset Mesa working tree cleanly so build-native-metal-plugin.py re-applies all recorded patches + yudi-a730-errata.patch
+          if [ -d "$MESA_DIR/.git" ]; then
+            git -C "$MESA_DIR" reset --hard "$MESA_SHA"
+            git -C "$MESA_DIR" clean -fdx
+          fi
+          # Ensure configure-only re-runs if patch list changed
+          rm -f UniXNU/build/turnip-darwin-macos27/build.ninja UniXNU/build/mesa-host-macos27/build.ninja || true
+
       - name: Build NativeMetal V3 desktop-addon.bin (A730 + Parallel Shaders + A2D Rot)
         env:
           YUDI_PAGESIZE: ${{ inputs.pagesize }}

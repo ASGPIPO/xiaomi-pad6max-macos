@@ -104,17 +104,25 @@ def prelink_kernel(unprelinked: Path, out_macho: Path) -> None:
     ])
 
 
-def pack_boot_image(stage_dir: Path, kernel_macho: Path, adt_host: Path, kernel_args: str, page_size: int = 4096) -> None:
+def pack_boot_image(
+    stage_dir: Path,
+    kernel_macho: Path,
+    adt_host: Path,
+    kernel_args: str,
+    page_size: int = 4096,
+    gpu_addon_override: Path | None = None,
+    trustcache_override: Path | None = None,
+) -> None:
     def vm_path(p: Path) -> str:
         rel = p.resolve().relative_to(SCRATCH.resolve())
         return f"/workspace/yudi/{rel}"
 
-    gpu_addon = (
+    gpu_addon = gpu_addon_override or (
         SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-p16384/desktop-addon.bin"
         if page_size == 16384
         else SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v2-p4096/desktop-addon.bin"
     )
-    trustcache = SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v2-p4096.bin"
+    trustcache = trustcache_override or (SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v2-p4096.bin")
     env = dict(os.environ, LIMA_HOME=str(SCRATCH / "lima-home"))
 
     cmd = [
@@ -267,6 +275,8 @@ def main() -> int:
     ap.add_argument("--adt", type=Path, default=SCRATCH / "assets/flashable-26C5035r/kernel-desktop-10g-pure-id.adt")
     ap.add_argument("--kernel-args", default=DEFAULT_KERNEL_ARGS)
     ap.add_argument("--page-size", type=int, default=4096, choices=(4096, 16384))
+    ap.add_argument("--gpu-addon", type=Path, default=None, help="Optional override path for desktop-addon.bin")
+    ap.add_argument("--trustcache", type=Path, default=None, help="Optional override path for trustcache bundle")
     ap.add_argument("--no-boot", action="store_true", help="Build, pack, and gatekeep only (do not reboot tablet)")
     ap.add_argument("--reuse-prelinked", action="store_true", help="Reuse existing stage_dir/kernel.macho instead of re-running XnuPrelink")
     ap.add_argument("--timeout", type=int, default=115, help="Seconds to wait for SSH before auto-rollback")
@@ -287,7 +297,15 @@ def main() -> int:
         else:
             raise SystemExit("Must pass --run-id or --unprelinked")
         prelink_kernel(unpre, kernel_macho)
-    pack_boot_image(stage_dir, kernel_macho, args.adt, args.kernel_args, page_size=args.page_size)
+    pack_boot_image(
+        stage_dir,
+        kernel_macho,
+        args.adt,
+        args.kernel_args,
+        page_size=args.page_size,
+        gpu_addon_override=args.gpu_addon,
+        trustcache_override=args.trustcache,
+    )
 
     gate_cmd = [str(REPO_DIR / "scripts/verify_and_boot_yudi.sh"), str(stage_dir)]
     if args.no_boot:
