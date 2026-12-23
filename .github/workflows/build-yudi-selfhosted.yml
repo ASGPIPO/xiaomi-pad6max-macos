@@ -456,7 +456,7 @@ jobs:
             git -C UniXNU-sheng fetch --prune origin || true
           fi
           git -C UniXNU-sheng checkout --force "$SHENG_SHA"
-          for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi; do
+          for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth; do
             git_retry git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
           done
 

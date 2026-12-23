@@ -90,6 +90,8 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
+extern volatile uint32_t native_bluetooth_boot_state[12] __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
 }
 
@@ -1052,6 +1054,23 @@ static void handleConsoleCmd(const char *cmd) {
             }
         } else {
             conPrint("batt: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "bt")) {
+        if (&native_bluetooth_stats) {
+            snprintf(buf, sizeof(buf),
+                     "bt st=%llu err=%lld step=%llu baud=%llu tx=%llu rx=%llu irq=%llu to=%llu pwr=0x%llx own=0x%llx prod=0x%llx soc=0x%llx ver=0x%llx smmu=(%llu,%llu) qup=0x%llx proto=0x%llx\r\n",
+                     (unsigned long long)native_bluetooth_stats[0], (long long)(int64_t)native_bluetooth_stats[1],
+                     (unsigned long long)native_bluetooth_stats[14], (unsigned long long)native_bluetooth_stats[2],
+                     (unsigned long long)native_bluetooth_stats[3], (unsigned long long)native_bluetooth_stats[4],
+                     (unsigned long long)native_bluetooth_stats[5], (unsigned long long)native_bluetooth_stats[6],
+                     (unsigned long long)native_bluetooth_stats[20], (unsigned long long)native_bluetooth_stats[21],
+                     (unsigned long long)native_bluetooth_stats[17], (unsigned long long)native_bluetooth_stats[18],
+                     (unsigned long long)native_bluetooth_stats[19], (unsigned long long)native_bluetooth_stats[8],
+                     (unsigned long long)native_bluetooth_stats[9], (unsigned long long)native_bluetooth_stats[12],
+                     (unsigned long long)native_bluetooth_stats[11]);
+            conPrint(buf);
+        } else {
+            conPrint("bt: unavailable\r\n");
         }
     } else if (!strcmp(cmd, "sleep")) {
         if (&sheng_sleep_stats) {

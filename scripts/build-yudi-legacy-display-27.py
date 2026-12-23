@@ -490,6 +490,23 @@ probe_txt = probe_txt.replace(
     'sheng_sleep_probe();',
     1,
 )
+# Pull SM8475 WCN6855 BluetoothProbe.o strongly out of libYudiLegacyDisplay.a (opt-in via bluetooth=1).
+QBT_DIR = DEVICE / 'drivers/QcaBluetooth'
+if QBT_DIR.is_dir():
+    require('extern void sheng_bluetooth_probe(void) __attribute__((weak_import));' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_bluetooth_probe weak_import declaration')
+    require('if (sheng_bluetooth_probe) sheng_bluetooth_probe();' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_bluetooth_probe call')
+    probe_txt = probe_txt.replace(
+        'extern void sheng_bluetooth_probe(void) __attribute__((weak_import));',
+        'extern "C" void sheng_bluetooth_probe(void);',
+        1,
+    )
+    probe_txt = probe_txt.replace(
+        'if (sheng_bluetooth_probe) sheng_bluetooth_probe();',
+        'sheng_bluetooth_probe();',
+        1,
+    )
 probe_src.write_text(probe_txt)
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 
@@ -1335,7 +1352,254 @@ compile_c(ADSP_OUT / 'QcomQmp.c', ADSP_OUT / 'QcomQmp.o', extra=('-I', str(ADSP_
 adsp_c_objs.append(ADSP_OUT / 'QcomQmp.o')
 compile_c(ADSP_OUT / 'AdspFirmware.c', ADSP_OUT / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json', extra=('-I', str(KITS)))
 adsp_c_objs.append(ADSP_OUT / 'AdspFirmware.o')
-print('Three-track build: ADSP (polled-IPCC ph14) + Battery (YudiBattery) + Audio (8xCS35L43+4xDMIC) + Wi-Fi (YudiWifiPlatform)')
+
+# Track 4 (opt-in bluetooth=1): SM8475 WCN6855 Bluetooth on QUP2 SE5 (hsuart0@0x894000, SPI 587/INTID 619, SID 0x483)
+bt_objs = []
+if QBT_DIR.is_dir():
+    BT_OUT = OUT / 'yudi-bluetooth'
+    BT_OUT.mkdir(parents=True, exist_ok=True)
+    run([sys.executable, QBT_DIR / 'tools/prepare-linux.py'])
+    # SM8475 QUP2 SE5 (qupv3_se20_4uart) header + RCG + GCC clock vote (verified from capep.dts & gcc-sm8450.c)
+    (BT_OUT / 'Sm8550GeniUart.h').write_text('''/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef SM8550_GENI_UART_H
+#define SM8550_GENI_UART_H
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define SM8550_UART14_BASE 0x00894000ULL
+#define SM8550_QUP2_BASE 0x008c0000ULL
+#define SM8550_UART14_INTID 619u
+#define SM8550_QUP2_SID 0x483u
+struct sm8550_geni_clock_io {
+    void *context;
+    uint32_t (*read)(void *, uint32_t);
+    void (*write)(void *, uint32_t, uint32_t);
+    void (*delay_us)(void *, unsigned);
+};
+int sm8550_geni_uart14_source(const struct sm8550_geni_clock_io *, uint32_t baud, uint32_t *hz);
+bool sm8550_gcc_update32(volatile uint32_t *, uint32_t clear, uint32_t set);
+bool sm8550_geni_uart14_vote(volatile uint32_t *, bool enabled);
+#ifdef __cplusplus
+}
+#endif
+#endif
+''')
+    (BT_OUT / 'Sm8475GeniUart.c').write_text('''/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SM8475 GCC QUPV3_WRAP2_S5 RCG sequence from Linux gcc-sm8450.c (cmd_rcgr=0x2e618, GPLL0_OUT_EVEN=6, 300 MHz). */
+#include "Sm8550GeniUart.h"
+#include <sys/errno.h>
+int sm8550_geni_uart14_source(const struct sm8550_geni_clock_io *io, uint32_t baud, uint32_t *hz) {
+    if (!io || !io->read || !io->write || !io->delay_us || !hz) return -EINVAL;
+    uint32_t m, n, rate;
+    switch (baud) {
+        case 115200: m = 384; n = 15625; rate = 7372800; break;
+        case 3000000: m = 4; n = 25; rate = 48000000; break;
+        case 3200000: m = 64; n = 375; rate = 51200000; break;
+        case 4000000: m = 16; n = 75; rate = 64000000; break;
+        default: return -EINVAL;
+    }
+    const uint32_t root = 0x2e618u;
+    uint32_t dfs = io->read(io->context, root + 0x14u);
+    io->write(io->context, root + 0x14u, dfs & ~1u);
+    if (io->read(io->context, root + 0x14u) & 1u) return -EIO;
+    io->write(io->context, root + 8u, (io->read(io->context, root + 8u) & ~0xffffu) | m);
+    io->write(io->context, root + 12u, (io->read(io->context, root + 12u) & ~0xffffu) | (~(n - m) & 0xffffu));
+    io->write(io->context, root + 16u, (io->read(io->context, root + 16u) & ~0xffffu) | (~n & 0xffffu));
+    uint32_t cfg = io->read(io->context, root + 4u);
+    cfg = (cfg & ~(0x1fu | 0x700u | 0x3000u | 0x100000u)) | 1u | (6u << 8) | (2u << 12);
+    io->write(io->context, root + 4u, cfg);
+    io->write(io->context, root, io->read(io->context, root) | 1u);
+    for (unsigned i = 0; i < 1000; i++) {
+        if (!(io->read(io->context, root) & 1u)) { *hz = rate; return 0; }
+        io->delay_us(io->context, 1);
+    }
+    return -ETIMEDOUT;
+}
+''')
+    (BT_OUT / 'Sm8475Gcc.c').write_text('''/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SM8475 QUP2 SE5 (BIT 9 on GCC 0x62010) clock vote; preserves shared QUP2 core/AHB bits for YudiAudioProbe. */
+#include "Sm8550GeniUart.h"
+#include <IOKit/IOLocks.h>
+static IOLock *yudi_gcc_lock;
+static IOLock *get_gcc_lock(void) {
+    IOLock *lock = __atomic_load_n(&yudi_gcc_lock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *cand = IOLockAlloc();
+        if (!cand) return NULL;
+        if (__atomic_compare_exchange_n(&yudi_gcc_lock, &lock, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) lock = cand;
+        else IOLockFree(cand);
+    }
+    return lock;
+}
+bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) {
+    if (!reg) return false;
+    IOLock *lock = get_gcc_lock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    *reg = (*reg & ~clear) | set;
+    __asm__ volatile("dsb sy" ::: "memory");
+    bool ok = (*reg & set) == set && (*reg & (clear & ~set)) == 0;
+    IOLockUnlock(lock);
+    return ok;
+}
+bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
+    if (!reg) return false;
+    IOLock *lock = get_gcc_lock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    uint32_t value = *reg;
+    if (enabled) value |= 0x20fu; /* QUP2 core(0), s_ahb(1), m_ahb(2), core_2x(3), SE5(9) */
+    else value &= ~0x200u;        /* Gate SE5 only; leave shared QUP2 AHB/core intact for audio I2C */
+    *reg = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+    bool ok = enabled ? ((*reg & 0x20fu) == 0x20fu) : ((*reg & 0x200u) == 0u);
+    IOLockUnlock(lock);
+    return ok;
+}
+''')
+    # SM8475 Apps SMMU: only EL1 non-secure context banks < 28 are accessible (bank 26 dedicated to BT bypass).
+    smmu_bypass_h = (KITS / 'SmmuBypass.h').read_text()
+    require('if (count > 128) count = 128;' in smmu_bypass_h and 'p.bank = banks - 1;' in smmu_bypass_h,
+            'SmmuBypass.h missing expected SM8550 bank selection')
+    smmu_bypass_h = smmu_bypass_h.replace('if (count > 128) count = 128;', 'if (count > 120) count = 120;', 1)
+    smmu_bypass_h = smmu_bypass_h.replace('p.bank = banks - 1;', 'p.bank = (banks > 26u) ? 26u : (banks - 1u);', 1)
+    (BT_OUT / 'SmmuBypass.h').write_text(smmu_bypass_h)
+
+    # WCN6855 firmware loader: allow hpbtfwXX.tlv / hpnvXX.bin / hpnvXX.bXXX (and hmt*), checking both ngpu and user data dir.
+    bt_fw_c = (KITS / 'BluetoothFirmware.c').read_text()
+    require('!strncmp(name,"hmtbtfw",7)' in bt_fw_c, 'BluetoothFirmware.c missing hmtbtfw check')
+    bt_fw_c = bt_fw_c.replace(
+        'if(strlen(name)==13 && !strncmp(name,"hmtbtfw",7) && hex_digit(name[7]) && hex_digit(name[8]) &&\n'
+        '        !strcmp(name+9,".tlv"))return true;\n'
+        '    if(strncmp(name,"hmtnv",5) || strlen(name)<11 || !hex_digit(name[5]) || !hex_digit(name[6]))return false;\n'
+        '    if(!strcmp(name+7,".bin"))return true;\n'
+        '    if(name[7]!=\'.\' || name[8]!=\'b\')return false;\n'
+        '    size_t length=strlen(name+9);if(length<2 || length>4)return false;\n'
+        '    for(size_t i=9;name[i];i++)if(!hex_digit(name[i]))return false;\n'
+        '    return true;',
+        'size_t nlen=strlen(name);\n'
+        '    if(nlen==12 && !strncmp(name,"hpbtfw",6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name+8,".tlv"))return true;\n'
+        '    if(nlen==13 && !strncmp(name,"hmtbtfw",7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name+9,".tlv"))return true;\n'
+        '    const char *nv=NULL;\n'
+        '    if(!strncmp(name,"hpnv",4) && nlen>=10 && hex_digit(name[4]) && hex_digit(name[5]))nv=name+6;\n'
+        '    else if(!strncmp(name,"hmtnv",5) && nlen>=11 && hex_digit(name[5]) && hex_digit(name[6]))nv=name+7;\n'
+        '    if(!nv)return false;\n'
+        '    if(!strcmp(nv,".bin"))return true;\n'
+        '    if(nv[0]!=\'.\' || nv[1]!=\'b\')return false;\n'
+        '    size_t elen=strlen(nv+2);if(elen<2 || elen>4)return false;\n'
+        '    for(size_t i=2;nv[i];i++)if(!hex_digit(nv[i]))return false;\n'
+        '    return true;',
+        1,
+    )
+    bt_fw_c = bt_fw_c.replace(
+        'char path[160];snprintf(path,sizeof(path),"%s/%s",SHENG_BT_FIRMWARE_ROOT,name+4);\n'
+        '    vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULL;\n'
+        '    int error=vnode_open(path,FREAD,0,0,&vp,ctx);',
+        'char path[160];snprintf(path,sizeof(path),"%s/%s",SHENG_BT_FIRMWARE_ROOT,name+4);\n'
+        '    vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULL;\n'
+        '    int error=vnode_open(path,FREAD,0,0,&vp,ctx);\n'
+        '    if(error){snprintf(path,sizeof(path),"/Users/yudi/.yudi-fw/qca/%s",name+4);error=vnode_open(path,FREAD,0,0,&vp,ctx);}',
+        1,
+    )
+    (BT_OUT / 'BluetoothFirmware.c').write_text(bt_fw_c)
+
+    # Patch qbt_linux.c to use QCA_WCN6855 instead of QCA_WCN7850
+    qbt_linux_c = (QBT_DIR / 'src/qbt_linux.c').read_text()
+    require('QCA_WCN7850' in qbt_linux_c, 'qbt_linux.c missing QCA_WCN7850')
+    (BT_OUT / 'qbt_linux_yudi.c').write_text(qbt_linux_c.replace('QCA_WCN7850', 'QCA_WCN6855'))
+
+    # Patch BluetoothProbe.cpp for SM8475 GCC/QUP2/WCN6855 + ADT-independent IOService("bluetooth") registration
+    bt_probe_cpp = (KITS / 'BluetoothProbe.cpp').read_text()
+    for old_s, new_s in (
+        ('extern "C" volatile uint32_t native_wifi_stats[29];',
+         'extern "C" volatile int32_t native_yudi_wifi_stats[16];'),
+        ('0x52010', '0x62010'),
+        ('0x52018', '0x62018'),
+        ('0x1e754', '0x2e610'),
+        ('if(bt.wrapper.va[1]<0x20050000)return -ENOTSUP;',
+         'if(bt.wrapper.va[1]<0x20000000)return -ENOTSUP;'),
+        ('    if(wifi>=2) {\n'
+         '        uint64_t end=nowNs(nullptr)+15000000000ULL;\n'
+         '        while(nowNs(nullptr)<end) {\n'
+         '            int32_t stage=(int32_t)native_wifi_stats[0];\n'
+         '            if(stage<0 || stage>=17)break;\n'
+         '            waitUntil(nullptr,nowNs(nullptr)+10000000ULL);\n'
+         '        }\n'
+         '    }',
+         '    if(wifi>=1) {\n'
+         '        uint64_t end=nowNs(nullptr)+25000000000ULL;\n'
+         '        while(nowNs(nullptr)<end) {\n'
+         '            int32_t stage=(int32_t)native_yudi_wifi_stats[0];\n'
+         '            if(stage<0 || stage>=50)break;\n'
+         '            waitUntil(nullptr,nowNs(nullptr)+50000000ULL);\n'
+         '        }\n'
+         '    }'),
+        ('        if(node && wire==1 && baud==3200000) {\n'
+         '            published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&\n'
+         '                node->setProperty("local-mac-address",bt.address,6);\n'
+         '            if(published && !bt.radio) {\n'
+         '                IOService *radio=new IOService;\n'
+         '                if(radio && radio->init()) {\n'
+         '                    radio->setName("bluetooth");\n'
+         '                    published=radio->setProperty("device_type","bluetooth") &&\n'
+         '                        radio->setProperty("transport-encoding",encoding) &&\n'
+         '                        radio->setProperty("transport-speed",speed) &&\n'
+         '                        radio->setProperty("local-mac-address",bt.address,6);',
+         '        const bool dtOk=(node && wire==1 && baud==3200000);\n'
+         '        uint32_t defWire=1u,defBaud=3200000u;\n'
+         '        OSData *encData=dtOk?encoding:OSData::withBytes(&defWire,4);\n'
+         '        OSData *spdData=dtOk?speed:OSData::withBytes(&defBaud,4);\n'
+         '        if(encData && spdData) {\n'
+         '            published=chosen->setProperty("mac-address-bluetooth0",bt.address,6);\n'
+         '            if(dtOk)published=published && node->setProperty("local-mac-address",bt.address,6);\n'
+         '            if(published && !bt.radio) {\n'
+         '                IOService *radio=new IOService;\n'
+         '                if(radio && radio->init()) {\n'
+         '                    radio->setName("bluetooth");\n'
+         '                    published=radio->setProperty("device_type","bluetooth") &&\n'
+         '                        radio->setProperty("transport-encoding",encData) &&\n'
+         '                        radio->setProperty("transport-speed",spdData) &&\n'
+         '                        radio->setProperty("local-mac-address",bt.address,6);'),
+        ('        if(node)node->release();',
+         '        if(!dtOk && encData)encData->release();\n'
+         '        if(!dtOk && spdData)spdData->release();\n'
+         '        if(node)node->release();'),
+    ):
+        require(old_s in bt_probe_cpp, f'BluetoothProbe.cpp missing pattern: {old_s[:60]}')
+        bt_probe_cpp = bt_probe_cpp.replace(old_s, new_s, 1)
+    (BT_OUT / 'BluetoothProbe.cpp').write_text(bt_probe_cpp)
+
+    qbt_inc = (
+        '-I', str(BT_OUT),
+        '-I', str(QBT_DIR / 'include'),
+        '-I', str(QBT_DIR / 'src'),
+        '-I', str(QBT_DIR / 'shim'),
+        '-I', str(QBT_DIR / 'out/linux'),
+        '-I', str(KITS),
+        '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-unused-function',
+    )
+    for stem, src_path, rec in (
+        ('qbt_core', QBT_DIR / 'src/qbt_core.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('qbt_linux_yudi', BT_OUT / 'qbt_linux_yudi.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('qbt_geni', QBT_DIR / 'src/qbt_geni.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('qbt_tty', QBT_DIR / 'src/qbt_tty.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('btqca', QBT_DIR / 'out/linux/btqca.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('Sm8475GeniUart', BT_OUT / 'Sm8475GeniUart.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+        ('Sm8475Gcc', BT_OUT / 'Sm8475Gcc.c', 'osfmk/DEVELOPMENT/startup.o.json'),
+        ('BluetoothFirmware', BT_OUT / 'BluetoothFirmware.c', 'bsd/DEVELOPMENT/kern_exec.o.json'),
+    ):
+        dst_o = BT_OUT / f'{stem}.o'
+        compile_c(src_path, dst_o, rec, extra=qbt_inc)
+        bt_objs.append(dst_o)
+    compile_cpp(BT_OUT / 'BluetoothProbe.cpp', BT_OUT / 'BluetoothProbe.o',
+                ('-I', str(BT_OUT), '-I', str(QBT_DIR / 'include'), '-I', str(KITS),
+                 '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
+    bt_objs.append(BT_OUT / 'BluetoothProbe.o')
+    print(f'Bluetooth: compiled SM8475 WCN6855 QcaBluetooth ({len(bt_objs)} objs, QUP2 SE5 0x894000, INTID 619, SID 0x483)')
+
+print('Four-track build: ADSP (polled-IPCC ph14) + Battery (YudiBattery) + Audio (8xCS35L43+4xDMIC) + Wi-Fi (YudiWifiPlatform) + BT (WCN6855 opt-in)')
 
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -1356,7 +1620,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', *adsp_c_objs,
      BATT_OUT / 'YudiBattmgr.o', BATT_OUT / 'YudiBatteryProbe.o', batt_late,
      AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
-     *wifi_objs])
+     *wifi_objs, *bt_objs])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

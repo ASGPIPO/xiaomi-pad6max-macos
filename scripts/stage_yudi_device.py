@@ -336,7 +336,6 @@ def main() -> int:
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_board_clock_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_video_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_wifi_probe(void) {}\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_bluetooth_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_adsp_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_battery_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_audio_probe(void) {}\\n"
@@ -533,8 +532,10 @@ def stage_device(
         lines = [ln for ln in series.read_text().splitlines() if "sheng-wifi-association-event.patch" not in ln]
         series.write_text("\n".join(lines) + "\n")
 
-    for drv in ("ShengHidInput", "QcomDwc3"):
-        shutil.copytree(sheng_dir / "drivers" / drv, yudi_dev / "drivers" / drv, dirs_exist_ok=True)
+    for drv in ("ShengHidInput", "QcomDwc3", "QcaBluetooth"):
+        src_drv = sheng_dir / "drivers" / drv
+        if src_drv.is_dir():
+            shutil.copytree(src_drv, yudi_dev / "drivers" / drv, dirs_exist_ok=True)
 
     pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
     if pol_src.is_dir():

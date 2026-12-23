@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
 #if __has_include(<pexpert/arm64/board_config.h>)
 #include <vm/memory_types.h>
 #else
@@ -166,7 +167,7 @@ struct YudiWifiState {
     volatile uint32_t stopped, wake, msiArrivals, msiPending, msiIrqHits;
     volatile bool msiAttached;
     uint32_t msiEmpty;
-    bool dmaOwned, hostMmioReady, classesLoaded;
+    bool dmaOwned, hostMmioReady, classesLoaded, suppliesReady;
     uint32_t smmuApproved;
     uint64_t initDeadline;
     DmaBlock *blocks;
@@ -182,6 +183,7 @@ struct YudiWifiState {
 
 YudiWifiState gWifi;
 volatile uint32_t gWifiStarted = 0;
+volatile uint32_t gWcnOwners = 0;
 
 uint64_t nowMs() {
     uint64_t ns = 0;
@@ -349,6 +351,8 @@ bool coldLink() {
 
     native_yudi_wifi_stats[0] = 11;
     if (!supplies()) return fail(11, "WLAN RPMh supplies failed");
+    gWifi.suppliesReady = true;
+    __atomic_or_fetch(&gWcnOwners, 1u, __ATOMIC_RELEASE);
     IOSleep(20);
     enableWlan();
 
@@ -1224,6 +1228,27 @@ extern "C" int yudi_wifi_status_text(char *out, size_t cap) {
                  (unsigned)native_wifi_note_n);
     }
     return 0;
+}
+
+extern "C" int sheng_wcn_power_get(unsigned radio) {
+    if (radio > 1u) return EINVAL;
+    if (!gWifi.suppliesReady) {
+        if (!supplies()) return EIO;
+        gWifi.suppliesReady = true;
+        IOSleep(20);
+    }
+    __atomic_or_fetch(&gWcnOwners, 1u << radio, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_wcn_power_put(unsigned radio) {
+    if (radio > 1u) return EINVAL;
+    __atomic_and_fetch(&gWcnOwners, ~(1u << radio), __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" unsigned sheng_wcn_power_owners(void) {
+    return __atomic_load_n(&gWcnOwners, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void sheng_wifi_probe(void) {

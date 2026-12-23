@@ -426,7 +426,6 @@ jobs:
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_board_clock_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_video_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_wifi_probe(void) {}\n"
-                  "__attribute__((weak, visibility(\"hidden\"))) void sheng_bluetooth_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_adsp_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_battery_probe(void) {}\n"
                   "__attribute__((weak, visibility(\"hidden\"))) void sheng_audio_probe(void) {}\n"
