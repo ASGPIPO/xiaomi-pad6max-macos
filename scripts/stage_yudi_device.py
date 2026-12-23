@@ -568,6 +568,15 @@ def stage_device(
 
     patch_gpu_sources(yudi_dev, unixnu_dir)
 
+    # Branding: report WCN6855 (SM8475 ath11k) instead of upstream sheng's WCN7850
+    for rel, old_s, new_s in (
+        ("package/WifiAwdlCore.h", 'static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";', 'static const char kHwVer[] SHENG_AWDL_DC = "WCN6855";'),
+        ("package/WifiNet.cpp", 'type == kDriverVersion ? "nativewifi 1" : "WCN7850";', 'type == kDriverVersion ? "nativewifi 1" : "WCN6855";'),
+    ):
+        p = yudi_dev / rel
+        if p.is_file():
+            apply_replacements(p, [(old_s, new_s)], rel)
+
     (yudi_dev / "package" / "BootDiagExport.c").write_text(BOOT_DIAG_EXPORT_C, encoding="utf-8")
     diag_py = yudi_dev / "scripts" / "build-yudi-diag-stubs.py"
     diag_py.write_text(DIAG_STUBS_PY, encoding="utf-8")
