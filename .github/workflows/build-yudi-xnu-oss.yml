@@ -139,7 +139,9 @@ jobs:
           cp yudi-port-lab/package/Yudi*.c yudi-port-lab/package/Yudi*.cpp yudi-port-lab/package/Yudi*.h yudi-device/package/
           cp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/
           cp yudi-port-lab/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/
-          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py
+          cp yudi-port-lab/scripts/build-yudi-ath11k.py yudi-device/scripts/
+          cp -r yudi-port-lab/scripts/yudi_patches yudi-device/scripts/
+          chmod +x yudi-device/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-adreno730-kits.py yudi-device/scripts/build-yudi-ath11k.py
           echo "Open-source placeholder firmware mode enabled (YUDI_PLACEHOLDER_FW=${YUDI_PLACEHOLDER_FW})" 
 
           python3 - <<'PY'
