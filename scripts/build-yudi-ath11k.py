@@ -141,6 +141,25 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         + 'static void make_nonce(u8 *out) { PongWifiRandom(out, 32); }\n'
         + sta[end:]
     )
+    # Linux v7.0 ath11k implements .bss_info_changed (NOT .link_info_changed or .vif_cfg_changed,
+    # which are ath12k MLO-only ops and NULL in ath11k_ops -> EL1 NULL jump panic on join!).
+    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved.
+    sta = sta.replace('#define IE_MAX 384', '#define IE_MAX 1024')
+    sta_helper = (
+        'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
+        'struct ieee80211_bss_conf *conf, u64 changed) {\n'
+        '    if (g_ops->link_info_changed) g_ops->link_info_changed(hw, vif, conf, changed);\n'
+        '    else if (g_ops->bss_info_changed) g_ops->bss_info_changed(hw, vif, conf, changed);\n'
+        '}\n'
+        'static inline void yudi_vif_cfg_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u64 changed) {\n'
+        '    if (g_ops->vif_cfg_changed) g_ops->vif_cfg_changed(hw, vif, changed);\n'
+        '    else if (g_ops->bss_info_changed) g_ops->bss_info_changed(hw, vif, &vif->bss_conf, changed);\n'
+        '}\n'
+    )
+    sta = sta.replace('static void tx_frame(', sta_helper + 'static void tx_frame(', 1)
+    assert 'g_ops->link_info_changed(' in sta and 'g_ops->vif_cfg_changed(' in sta
+    sta = sta.replace('g_ops->link_info_changed(', 'yudi_link_info_changed(')
+    sta = sta.replace('g_ops->vif_cfg_changed(', 'yudi_vif_cfg_changed(')
     (out / 'nw_sta_yudi.c').write_text(sta)
 
     pinned = out / 'pinned'
