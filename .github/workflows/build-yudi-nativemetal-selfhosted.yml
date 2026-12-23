@@ -209,9 +209,11 @@ jobs:
             done
             if [ -s /tmp/mesa-85fda3b3.bundle ]; then
               rm -rf "$MESA_DIR"
-              mkdir -p "$(dirname "$MESA_DIR")"
-              git clone /tmp/mesa-85fda3b3.bundle "$MESA_DIR"
-              git -C "$MESA_DIR" checkout --detach "$MESA_SHA"
+              mkdir -p "$MESA_DIR"
+              git init -q "$MESA_DIR"
+              git -C "$MESA_DIR" bundle unbundle /tmp/mesa-85fda3b3.bundle >/dev/null
+              printf '%s\n' "$MESA_SHA" > "$MESA_DIR/.git/shallow"
+              git -C "$MESA_DIR" checkout -q --detach "$MESA_SHA"
               rm -f /tmp/mesa-85fda3b3.bundle
               echo "Seeded $MESA_DIR @ $(git -C "$MESA_DIR" rev-parse --short HEAD)"
             fi

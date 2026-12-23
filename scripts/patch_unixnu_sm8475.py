@@ -249,6 +249,58 @@ def patch_bootstrap_and_sectalign(unixnu: Path) -> None:
                 print(f"Patched {bx}: 8-byte sectalign")
 
 
+def patch_prepare_xnu_source_mirrors(unixnu: Path) -> None:
+    """Allow prepare-xnu-source.py to fetch raw.githubusercontent.com via CN mirrors when direct resets."""
+    candidates = [unixnu / "scripts" / "prepare-xnu-source.py"]
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        candidates.extend(out_dir.rglob("prepare-xnu-source.py"))
+    old = """def fetch(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'unixnu-prepare-xnu-source'})
+    if TOKEN and urllib.parse.urlsplit(url).hostname in ('api.github.com', 'raw.githubusercontent.com'):
+        request.add_header('Authorization', f'Bearer {TOKEN}')
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                return response.read()
+        except (OSError, EOFError, http.client.IncompleteRead) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in (429, 500, 502, 503, 504):
+                raise
+            if attempt == 2:
+                raise
+            time.sleep(attempt + 1)"""
+    new = """def fetch(url):
+    urls = [url]
+    if url.startswith(('https://raw.githubusercontent.com/', 'https://codeload.github.com/')):
+        urls = [
+            'https://gh-proxy.org/' + url,
+            'https://ghfast.top/' + url,
+            'https://hk.gh-proxy.com/' + url,
+            url,
+        ]
+    last_err = None
+    for candidate in urls:
+        request = urllib.request.Request(candidate, headers={'User-Agent': 'unixnu-prepare-xnu-source'})
+        if TOKEN and urllib.parse.urlsplit(candidate).hostname in ('api.github.com', 'raw.githubusercontent.com'):
+            request.add_header('Authorization', f'Bearer {TOKEN}')
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    return response.read()
+            except (OSError, EOFError, http.client.IncompleteRead) as error:
+                last_err = error
+                if isinstance(error, urllib.error.HTTPError) and error.code not in (429, 500, 502, 503, 504):
+                    break
+                time.sleep(attempt + 1)
+    raise last_err"""
+    for p in candidates:
+        if p.is_file():
+            txt = p.read_text(encoding="utf-8")
+            if old in txt:
+                p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+                print(f"Patched {p}: CN mirror fallback for raw.githubusercontent.com")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu", type=Path, default=Path.cwd())
@@ -262,6 +314,7 @@ def main() -> int:
         patch_native_ufs_and_smmu(unixnu)
         patch_adreno_and_gmu(unixnu)
         patch_bootstrap_and_sectalign(unixnu)
+        patch_prepare_xnu_source_mirrors(unixnu)
     print(f"SM8475 UniXNU patches ({args.mode}) complete.")
     return 0
 

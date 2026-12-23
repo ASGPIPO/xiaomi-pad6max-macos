@@ -12,6 +12,7 @@
 //   - Apps SMMU SID 0x1c01 programming & PCIe Bus Master are STRICTLY BLOCKED unless
 //     explicitly approved (`wifi-smmu=1` or `smmuOk=1`).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IODeviceMemory.h>
@@ -83,7 +84,7 @@ constexpr uint32_t kParfMsi0  = 1u << 23;
 #endif
 constexpr size_t   kArenaBytes = 64u * 1024u * 1024u;
 constexpr size_t   kTableBytes = 512u * 1024u;
-constexpr unsigned kArenaBlocks = 8192u;
+constexpr unsigned kArenaBlocks = 32768u;
 constexpr uint16_t kWifiSid   = 0x1c01u;
 constexpr unsigned kFwCacheMax = 8u;
 
@@ -158,8 +159,10 @@ struct YudiWifiState {
     bool dmaOwned, hostMmioReady, classesLoaded;
     uint32_t smmuApproved;
     uint64_t initDeadline;
-    DmaBlock blocks[kArenaBlocks];
+    DmaBlock *blocks;
+    IOLock *dmaLock;
     unsigned blockCount;
+    unsigned dmaFailures;
     FwCacheEntry fwCache[kFwCacheMax];
     unsigned fwCacheCount;
     char macLine[40];
@@ -731,11 +734,13 @@ int fwGet(const char *path, const uint8_t **data, size_t *size) {
 
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
 void *dmaAlloc(size_t n, uint64_t *bus) {
-    if (!bus || !n || n > kArenaBytes) return nullptr;
+    if (!gWifi.blocks || !bus || !n || n > kArenaBytes) return nullptr;
     n = (n + 63u) & ~size_t(63u);
     if (n >= 4096u) n = (n + 4095u) & ~size_t(4095u);
     uint32_t align = 64u;
     if (n >= 4096u) { align = 4096u; while (align < n && align < (2u * 1024u * 1024u)) align <<= 1; }
+    if (gWifi.dmaLock) IOLockLock(gWifi.dmaLock);
+    void *result = nullptr;
     for (unsigned i = 0; i < gWifi.blockCount; ++i) {
         const DmaBlock b = gWifi.blocks[i];
         if (b.used) continue;
@@ -743,7 +748,7 @@ void *dmaAlloc(size_t n, uint64_t *bus) {
         const uint32_t pad = (uint32_t)((-addr) & (align - 1u));
         if (n > b.bytes || pad > b.bytes - n) continue;
         const unsigned extra = (pad ? 1u : 0u) + (b.bytes > pad + n ? 1u : 0u);
-        if (gWifi.blockCount + extra > kArenaBlocks) return nullptr;
+        if (gWifi.blockCount + extra > kArenaBlocks) continue;
         memmove(gWifi.blocks + i + extra, gWifi.blocks + i, (gWifi.blockCount - i) * sizeof(DmaBlock));
         gWifi.blockCount += extra;
         unsigned at = i;
@@ -751,31 +756,50 @@ void *dmaAlloc(size_t n, uint64_t *bus) {
         gWifi.blocks[at] = {b.at + pad, (uint32_t)n, true};
         if (b.bytes > pad + n) gWifi.blocks[at + 1] = {b.at + pad + (uint32_t)n, b.bytes - pad - (uint32_t)n, false};
         *bus = kIova + 4096u + b.at + pad;
-        void *p = gWifi.arenaVa + b.at + pad;
-        bzero(p, n);
-        return p;
+        result = gWifi.arenaVa + b.at + pad;
+        break;
     }
-    return nullptr;
+    if (!result) {
+        const unsigned failN = ++gWifi.dmaFailures;
+        const unsigned bc = gWifi.blockCount;
+        if (gWifi.dmaLock) IOLockUnlock(gWifi.dmaLock);
+        if (failN <= 8u || (failN & 255u) == 0u) {
+            IOLog("[YUDI-WIFI-DMA] alloc failed #%u want=%zu blocks=%u/%u\n", failN, n, bc, kArenaBlocks);
+        }
+        return nullptr;
+    }
+    if (gWifi.dmaLock) IOLockUnlock(gWifi.dmaLock);
+    bzero(result, n);
+    return result;
 }
 
 void dmaFree(size_t, void *p, uint64_t) {
+    if (!gWifi.blocks || !p) return;
+    if (reinterpret_cast<uintptr_t>(p) < reinterpret_cast<uintptr_t>(gWifi.arenaVa)) return;
     const uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(gWifi.arenaVa);
-    for (unsigned i = 0; i < gWifi.blockCount; ++i) {
-        if (gWifi.blocks[i].at == off && gWifi.blocks[i].used) {
-            gWifi.blocks[i].used = false;
-            if (i + 1 < gWifi.blockCount && !gWifi.blocks[i + 1].used) {
-                gWifi.blocks[i].bytes += gWifi.blocks[i + 1].bytes;
-                memmove(gWifi.blocks + i + 1, gWifi.blocks + i + 2, (gWifi.blockCount - i - 2) * sizeof(DmaBlock));
-                --gWifi.blockCount;
-            }
-            if (i && !gWifi.blocks[i - 1].used) {
-                gWifi.blocks[i - 1].bytes += gWifi.blocks[i].bytes;
-                memmove(gWifi.blocks + i, gWifi.blocks + i + 1, (gWifi.blockCount - i - 1) * sizeof(DmaBlock));
-                --gWifi.blockCount;
-            }
-            return;
+    if (off >= kArenaBytes) return;
+    if (gWifi.dmaLock) IOLockLock(gWifi.dmaLock);
+    unsigned lo = 0, hi = gWifi.blockCount;
+    while (lo < hi) {
+        const unsigned mid = lo + ((hi - lo) >> 1);
+        if (gWifi.blocks[mid].at < off) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < gWifi.blockCount && gWifi.blocks[lo].at == off && gWifi.blocks[lo].used) {
+        unsigned i = lo;
+        gWifi.blocks[i].used = false;
+        if (i + 1u < gWifi.blockCount && !gWifi.blocks[i + 1u].used) {
+            gWifi.blocks[i].bytes += gWifi.blocks[i + 1u].bytes;
+            memmove(gWifi.blocks + i + 1u, gWifi.blocks + i + 2u, (gWifi.blockCount - i - 2u) * sizeof(DmaBlock));
+            --gWifi.blockCount;
+        }
+        if (i && !gWifi.blocks[i - 1u].used) {
+            gWifi.blocks[i - 1u].bytes += gWifi.blocks[i].bytes;
+            memmove(gWifi.blocks + i, gWifi.blocks + i + 1u, (gWifi.blockCount - i - 1u) * sizeof(DmaBlock));
+            --gWifi.blockCount;
         }
     }
+    if (gWifi.dmaLock) IOLockUnlock(gWifi.dmaLock);
 }
 
 uint64_t dmaMap(void *p, size_t n, int) {
@@ -940,8 +964,14 @@ void wifiWorker(void *arg, wait_result_t) {
     w32(gWifi.dbi, kMsiMask, 0u);
     w32(gWifi.dbi, kMsiEnable, ~0u);
 
+    if (!gWifi.blocks) {
+        gWifi.blocks = static_cast<DmaBlock *>(IOMallocData(kArenaBlocks * sizeof(DmaBlock)));
+        if (!gWifi.blocks) { fail(56, "DMA block table alloc failed"); thread_terminate(current_thread()); return; }
+    }
+    if (!gWifi.dmaLock) gWifi.dmaLock = IOLockAlloc();
     gWifi.blocks[0] = {0u, (uint32_t)kArenaBytes, false};
     gWifi.blockCount = 1u;
+    gWifi.dmaFailures = 0u;
 
     static const lx_platform platform = {
         nowMs, sleepWorker, pollWorker, logMsg, haltWorker,
