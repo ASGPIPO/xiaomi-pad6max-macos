@@ -79,6 +79,8 @@
 @property (strong) YudiBarView *barView;
 @property (strong) NSMenuItem *detailItem;
 @property (strong) NSMenuItem *ipItem;
+@property (strong) NSMenuItem *autoRotateItem;
+@property (assign) BOOL autoRotateEnabled;
 @property (assign) uint64_t prevUser, prevSys, prevIdle, prevNice;
 @property (assign) uint64_t prevNetIn, prevNetOut;
 @property (assign) NSTimeInterval prevTime;
@@ -167,17 +169,38 @@ static NSString *fmt_net(double bps) {
     [t launch];
 }
 
+- (void)toggleAutoRotate:(id)sender {
+    self.autoRotateEnabled = !self.autoRotateEnabled;
+    NSString *flagPath = [NSHomeDirectory() stringByAppendingPathComponent:@".yudi_auto_rotate"];
+    [(self.autoRotateEnabled ? @"1\n" : @"0\n") writeToFile:flagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    self.autoRotateItem.state = self.autoRotateEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    self.autoRotateItem.title = self.autoRotateEnabled ? @"🔄 重力自动翻转（已开启）" : @"🔒 重力自动翻转（已锁定）";
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // Clean 2-row hardware stats bar ONLY (CPU | RAM | SSD | Up/Down)
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:182.0];
     self.barView = [[YudiBarView alloc] initWithFrame:NSMakeRect(0, 0, 182, 22)];
     [self.statusItem.button addSubview:self.barView];
 
+    NSString *flagPath = [NSHomeDirectory() stringByAppendingPathComponent:@".yudi_auto_rotate"];
+    NSString *flagVal = [NSString stringWithContentsOfFile:flagPath encoding:NSUTF8StringEncoding error:nil];
+    self.autoRotateEnabled = (flagVal && [flagVal hasPrefix:@"1"]);
+
     NSMenu *menu = [[NSMenu alloc] init];
-    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.4 (NativeMetal)" action:nil keyEquivalent:@""];
+    self.detailItem = [[NSMenuItem alloc] initWithTitle:@"YudiStats 2.5 (NativeMetal)" action:nil keyEquivalent:@""];
     self.ipItem = [[NSMenuItem alloc] initWithTitle:@"Wi-Fi IP: ..." action:nil keyEquivalent:@""];
     [menu addItem:self.detailItem];
     [menu addItem:self.ipItem];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    self.autoRotateItem = [[NSMenuItem alloc] initWithTitle:(self.autoRotateEnabled ? @"🔄 重力自动翻转（已开启）" : @"🔒 重力自动翻转（已锁定）")
+                                                     action:@selector(toggleAutoRotate:)
+                                              keyEquivalent:@"r"];
+    self.autoRotateItem.target = self;
+    self.autoRotateItem.state = self.autoRotateEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:self.autoRotateItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 YudiStats" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
