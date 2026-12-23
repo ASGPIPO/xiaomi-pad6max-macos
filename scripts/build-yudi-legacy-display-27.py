@@ -413,9 +413,6 @@ extern "C" void *arm64_platform_idle_enter_hook = nullptr;
 extern "C" void *arm64_platform_idle_resume_hook = nullptr;
 extern "C" volatile uint32_t native_external_display_active = 0;
 extern "C" volatile uint32_t sheng_system_sleeping = 0;
-extern "C" void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
-extern "C" int native_aks_per_user_not_found(void) { return 1; }
-extern "C" int native_aks_soft_screen_lock(void) { return 1; }
 extern "C" bool native_dpu_ubwc_ready(void) { return false; }
 extern "C" void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
 extern "C" bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { if (out_comp) *out_comp = nullptr; return false; }
@@ -429,7 +426,8 @@ extern "C" void sheng_gpu_note_display_wait(void) {}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
-compile_cpp(KITS / 'KeyStoreProbe.cpp', OUT / 'KeyStoreProbe.o', ('-DXNU_TARGET_OS_OSX=1',))
+keystore_src = KITS / 'YudiKeyStoreProbe.cpp' if (KITS / 'YudiKeyStoreProbe.cpp').is_file() else KITS / 'KeyStoreProbe.cpp'
+compile_cpp(keystore_src, OUT / 'KeyStoreProbe.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/AppleKeyStoreState'), '-DXNU_TARGET_OS_OSX=1'))
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
@@ -489,6 +487,7 @@ aes_late = AES_OUT / 'NativeAES.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',
      AES_OUT / 'NativeAES.o', aes_late])
 compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ())
+compile_cpp(KITS / 'FairPlayIdentity.cpp', AES_OUT / 'FairPlayIdentity.o', ('-I', str(KITS)))
 print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches {len(aes_slots)} diversities')
 
 # 3b. Compile virtual en0 (ShengEthernet, IOEthernetController for IOTimeSyncFamily / clocksyncd / WindowServer)
@@ -1193,7 +1192,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late,
-     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
+     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o', AES_OUT / 'FairPlayIdentity.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',

@@ -296,7 +296,7 @@ void panelEsdWorker(void *, wait_result_t) {
         const uint32_t e0 = gpioIn(kPinEsd0);
         const uint32_t e1 = gpioIn(kPinEsd1);
         if (e0 || e1) {
-            if (++highStreak == 2u) {
+            if (++highStreak == 10u) {
                 const int rc = doRecover();
                 IOLog("YudiPanelEsd: recover #%u rc=%d esd=(%u,%u)\n",
                       gPanel.recoveries, rc, gpioIn(kPinEsd0), gpioIn(kPinEsd1));
