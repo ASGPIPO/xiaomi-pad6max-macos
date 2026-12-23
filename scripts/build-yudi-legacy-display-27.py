@@ -408,24 +408,24 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-/* Weak compatibility shims for UniXNU main (ArmCpu, AppleKeyStoreState, NativeLegacyDisplay) */
-extern "C" __attribute__((weak)) void *arm64_platform_idle_enter_hook = nullptr;
-extern "C" __attribute__((weak)) void *arm64_platform_idle_resume_hook = nullptr;
-extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;
-extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;
-extern "C" __attribute__((weak)) void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
-extern "C" __attribute__((weak)) int native_aks_per_user_not_found(void) { return 1; }
-extern "C" __attribute__((weak)) int native_aks_soft_screen_lock(void) { return 1; }
-extern "C" __attribute__((weak)) bool native_dpu_ubwc_ready(void) { return false; }
-extern "C" __attribute__((weak)) void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
-extern "C" __attribute__((weak)) bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { if (out_comp) *out_comp = nullptr; return false; }
-extern "C" __attribute__((weak)) bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool) { return false; }
-extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool) {}
-extern "C" __attribute__((weak)) bool sheng_display_standby_wait_awake(void) { return true; }
-extern "C" __attribute__((weak)) int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
-extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool) {}
-extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
-extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void) {}
+/* Compatibility shims for UniXNU main (strong definitions so LC_DYLD_CHAINED_FIXUPS has 0 imports) */
+extern "C" void *arm64_platform_idle_enter_hook = nullptr;
+extern "C" void *arm64_platform_idle_resume_hook = nullptr;
+extern "C" volatile uint32_t native_external_display_active = 0;
+extern "C" volatile uint32_t sheng_system_sleeping = 0;
+extern "C" void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
+extern "C" int native_aks_per_user_not_found(void) { return 1; }
+extern "C" int native_aks_soft_screen_lock(void) { return 1; }
+extern "C" bool native_dpu_ubwc_ready(void) { return false; }
+extern "C" void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { if (out_comp) *out_comp = nullptr; return false; }
+extern "C" bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool) { return false; }
+extern "C" void sheng_display_standby_notify(bool) {}
+extern "C" bool sheng_display_standby_wait_awake(void) { return true; }
+extern "C" int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
+extern "C" void sheng_dpu_vblank_arm(bool) {}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
+extern "C" void sheng_gpu_note_display_wait(void) {}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 

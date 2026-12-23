@@ -105,6 +105,8 @@ def main() -> None:
         str(patched_native),
         "--prelinked",
         str(args.kernelcache),
+        "--slide",
+        str(prelink.get("slide", "0x0")),
         "--output",
         str(args.output),
     ]
