@@ -754,10 +754,14 @@ compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgener
 compile_cpp(KITS / 'ButtonProbe.cpp', HID_OUT / 'ButtonProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
 
 touch_fw_path = DEVICE / 'firmware/novatek/novatek_nt36532_m80_fw_csot.bin'
-require(touch_fw_path.is_file(), f'Missing yudi Novatek touch firmware at {touch_fw_path}')
-touch_fw_bytes = touch_fw_path.read_bytes()
-require(hashlib.sha256(touch_fw_bytes).hexdigest() == 'ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4',
-        'novatek_nt36532_m80_fw_csot.bin sha256 mismatch')
+if os.environ.get('YUDI_PLACEHOLDER_FW') == '1' and not touch_fw_path.is_file():
+    touch_fw_bytes = b'YUDI_OSS_PLACEHOLDER_NVT_245760!' + b'\x00' * (245760 - 32)
+    print('Using 245760-byte open-source placeholder for native_touch_firmware (inject locally before prelink)')
+else:
+    require(touch_fw_path.is_file(), f'Missing yudi Novatek touch firmware at {touch_fw_path}')
+    touch_fw_bytes = touch_fw_path.read_bytes()
+    require(hashlib.sha256(touch_fw_bytes).hexdigest() == 'ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4',
+            'novatek_nt36532_m80_fw_csot.bin sha256 mismatch')
 (HID_OUT / 'NvtFirmware.c').write_text(
     '/* Xiaomi yudi OEM Novatek NT36532 firmware */\n#include <stdint.h>\n'
     f'const uint32_t native_touch_firmware_size = {len(touch_fw_bytes)};\n'

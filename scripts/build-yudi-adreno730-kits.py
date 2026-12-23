@@ -41,6 +41,11 @@ for key, pin in FW_PINS.items():
     dest = fw_dir / key
     if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != pin['sha256']:
         if not pin['url']:
+            if os.environ.get('YUDI_PLACEHOLDER_FW') == '1' and key.endswith('a730_zap.mbn'):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b'YUDI_OSS_PLACEHOLDER_ZAP_011608!' + b'\x00' * (pin['bytes'] - 32))
+                print(f'Using {pin["bytes"]}-byte open-source placeholder for {key} (inject locally before prelink)')
+                continue
             raise SystemExit(
                 f'Missing device-extracted firmware {dest}. Extract {Path(key).name} from your own '
                 f'Xiaomi Pad 6 Max 14 vendor partition (expected sha256={pin["sha256"]}) or set YUDI_FIRMWARE_DIR.'
