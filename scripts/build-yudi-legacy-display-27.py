@@ -1504,6 +1504,8 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
         '    if(error){snprintf(path,sizeof(path),"/Users/yudi/.yudi-fw/qca/%s",name+4);error=vnode_open(path,FREAD,0,0,&vp,ctx);}',
         1,
     )
+    bt_fw_c = bt_fw_c.replace('int sheng_bt_firmware_read(', 'int yudi_bt_firmware_read(', 1)
+    bt_fw_c = bt_fw_c.replace('void sheng_bt_firmware_release(', 'void yudi_bt_firmware_release(', 1)
     (BT_OUT / 'BluetoothFirmware.c').write_text(bt_fw_c)
 
     # Patch qbt_linux.c to use QCA_WCN6855 instead of QCA_WCN7850
@@ -1514,6 +1516,11 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
     # Patch BluetoothProbe.cpp for SM8475 GCC/QUP2/WCN6855 + ADT-independent IOService("bluetooth") registration
     bt_probe_cpp = (KITS / 'BluetoothProbe.cpp').read_text()
     for old_s, new_s in (
+        ('#include "BluetoothFirmware.h"',
+         'extern "C" int yudi_bt_firmware_read(const char *name, uint8_t **data, size_t *size);\n'
+         'extern "C" void yudi_bt_firmware_release(uint8_t *data, size_t size);'),
+        ('sheng_bt_firmware_read(', 'yudi_bt_firmware_read('),
+        ('sheng_bt_firmware_release(', 'yudi_bt_firmware_release('),
         ('extern "C" volatile uint32_t native_wifi_stats[29];',
          'extern "C" volatile int32_t native_yudi_wifi_stats[16];'),
         ('0x52010', '0x62010'),
