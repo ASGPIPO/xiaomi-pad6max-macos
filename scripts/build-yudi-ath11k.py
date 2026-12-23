@@ -143,16 +143,42 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     )
     # Linux v7.0 ath11k implements .bss_info_changed (NOT .link_info_changed or .vif_cfg_changed,
     # which are ath12k MLO-only ops and NULL in ath11k_ops -> EL1 NULL jump panic on join!).
-    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved,
-    # while clamping nw_wifi_bss_get() to sizeof(o->ie) (384 B) so callers with struct nw_bss_info
-    # on their kernel stack never overflow!
+    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved
+    # inside nw_sta.c, while packing nw_wifi_bss_get() into sizeof(o->ie) (384 B) on EXACT TLV
+    # boundaries prioritizing non-vendor IEs (SSID/RSN/Country/HT/VHT/HE) + WPA1/WMM vendor OUI
+    # (00:50:f2) so CoreWLAN/airportd never sees a truncated RSN or malformed TLV AND callers with
+    # struct nw_bss_info on their kernel stack never overflow!
     sta = sta.replace('#define IE_MAX 384', '#define IE_MAX 1024')
+    ie_packer = (
+        'static void yudi_copy_bss_ies(u8 *dst, u16 cap, const u8 *src, u16 slen, u16 *out_len) {\n'
+        '    if (slen <= cap) { memcpy(dst, src, slen); *out_len = slen; return; }\n'
+        '    u16 d = 0;\n'
+        '    for (u16 o = 0; o + 2u <= slen; ) {\n'
+        '        u16 tlen = (u16)(2u + src[o + 1u]);\n'
+        '        if (o + tlen > slen) break;\n'
+        '        int keep = (src[o] != 221u) ||\n'
+        '                   (tlen >= 6u && src[o + 2u] == 0x00u && src[o + 3u] == 0x50u && src[o + 4u] == 0xf2u);\n'
+        '        if (keep && d + tlen <= cap) { memcpy(dst + d, src + o, tlen); d += tlen; }\n'
+        '        o += tlen;\n'
+        '    }\n'
+        '    for (u16 o = 0; o + 2u <= slen; ) {\n'
+        '        u16 tlen = (u16)(2u + src[o + 1u]);\n'
+        '        if (o + tlen > slen) break;\n'
+        '        int other = (src[o] == 221u) &&\n'
+        '                    !(tlen >= 6u && src[o + 2u] == 0x00u && src[o + 3u] == 0x50u && src[o + 4u] == 0xf2u);\n'
+        '        if (other && d + tlen <= cap) { memcpy(dst + d, src + o, tlen); d += tlen; }\n'
+        '        o += tlen;\n'
+        '    }\n'
+        '    *out_len = d;\n'
+        '}\n'
+    )
     old_bss_copy = 'o->ie_len = b->ie_len; memcpy(o->ie, b->ie, b->ie_len);'
-    new_bss_copy = 'u16 n = b->ie_len <= sizeof(o->ie) ? b->ie_len : (u16)sizeof(o->ie); o->ie_len = n; memcpy(o->ie, b->ie, n);'
+    new_bss_copy = 'yudi_copy_bss_ies(o->ie, (u16)sizeof(o->ie), b->ie, b->ie_len, &o->ie_len);'
     assert old_bss_copy in sta, 'nw_sta.c missing nw_wifi_bss_get ie copy'
     sta = sta.replace(old_bss_copy, new_bss_copy, 1)
     sta_helper = (
-        'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
+        ie_packer
+        + 'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
         'struct ieee80211_bss_conf *conf, u64 changed) {\n'
         '    if (g_ops->link_info_changed) g_ops->link_info_changed(hw, vif, conf, changed);\n'
         '    else if (g_ops->bss_info_changed) g_ops->bss_info_changed(hw, vif, conf, changed);\n'

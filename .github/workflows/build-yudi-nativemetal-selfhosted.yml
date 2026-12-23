@@ -230,7 +230,23 @@ jobs:
         run: |
           set -euo pipefail
           cd "$WS_ROOT"
-          git -C yudi-port-lab fetch --prune origin
+          # Sync yudi-port-lab with mirror rotation (protects against transient 403/429 on CN mirrors)
+          FETCH_OK=0
+          for gp in "https://ghfast.top/https://github.com/" "https://kkgithub.com/" "https://hk.gh-proxy.com/https://github.com/" "https://ghproxy.net/https://github.com/" "https://github.com/"; do
+            for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+              git config --global --unset-all "$k" 2>/dev/null || true
+            done
+            if [ "$gp" != "https://github.com/" ]; then
+              git config --global "url.${gp}.insteadOf" "https://github.com/"
+            fi
+            if git -C yudi-port-lab fetch --prune origin; then
+              FETCH_OK=1
+              echo "Fetched yudi-port-lab via $gp"
+              break
+            fi
+            sleep 3
+          done
+          [ "$FETCH_OK" -eq 1 ] || { echo "ERROR: failed to fetch yudi-port-lab"; exit 1; }
           git -C yudi-port-lab checkout --force "${GITHUB_SHA}"
           git -C yudi-port-lab clean -fdx
 

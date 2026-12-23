@@ -381,15 +381,32 @@ jobs:
           TARGET_SHA="${GITHUB_SHA}"
           CORE_REF="${{ inputs.core_ref }}"
 
-          # Helper: retry git commands on transient 429 rate-limits from CN mirrors
+          # Helper: retry git commands with mirror rotation on transient 403/429 rate-limits from CN mirrors
           git_retry() {
             local attempt
-            for attempt in 1 2 3 4 5; do
+            local mirrors=(
+              "${GIT_MIRROR_PREFIX:-https://ghfast.top/https://github.com/}"
+              "https://ghfast.top/https://github.com/"
+              "https://kkgithub.com/"
+              "https://hk.gh-proxy.com/https://github.com/"
+              "https://ghproxy.net/https://github.com/"
+              "https://github.com/"
+            )
+            for attempt in 0 1 2 3 4 5; do
+              if [ "$attempt" -gt 0 ]; then
+                local gp="${mirrors[$attempt]}"
+                for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+                  git config --global --unset-all "$k" 2>/dev/null || true
+                done
+                if [ "$gp" != "https://github.com/" ]; then
+                  git config --global "url.${gp}.insteadOf" "https://github.com/"
+                fi
+                echo "WARN: retrying via $gp (attempt $((attempt+1))/6)..."
+                sleep 4
+              fi
               if "$@"; then
                 return 0
               fi
-              echo "WARN: git command failed (attempt $attempt/5), sleeping $((attempt * 8))s before retry..."
-              sleep $((attempt * 8))
             done
             return 1
           }
