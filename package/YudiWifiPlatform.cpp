@@ -919,8 +919,13 @@ void waitWorker(unsigned us) {
 
 #endif
 
-void wifiWorker(void *, wait_result_t) {
+void wifiWorker(void *arg, wait_result_t) {
     thread_set_thread_name(current_thread(), "yudi-wifi");
+    const unsigned delaySec = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
+    if (delaySec > 0 && delaySec <= 180u) {
+        IOLog("[YUDI-WIFI] boot settle delay %us before coldLink\n", delaySec);
+        IOSleep(delaySec * 1000u);
+    }
     if (!coldLink()) { thread_terminate(current_thread()); return; }
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
     if (!setupIsolation()) { thread_terminate(current_thread()); return; }
@@ -999,6 +1004,13 @@ void wifiWorker(void *, wait_result_t) {
 #endif
                 }
                 if (gWifi.classesLoaded) {
+                    // Use stable locally-administered MAC if firmware reports default QCA 00:03:7f:*
+                    if (st.mac[0] == 0x00 && st.mac[1] == 0x03 && st.mac[2] == 0x7f) {
+                        static const uint8_t kYudiMac[6] = {0x6a, 0x14, 0xc6, 0x18, 0xf8, 0xbd};
+                        memcpy(st.mac, kYudiMac, 6);
+                    }
+                    IOLog("[YUDI-WIFI] en0 mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+                          st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
                     sheng_wifi_net_start(st.mac);
                     native_yudi_wifi_stats[7] = 1;
                     native_yudi_wifi_stats[0] = 70;
@@ -1050,16 +1062,20 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     logMsg(level, line);
 }
 
-extern "C" int yudi_wifi_launch(unsigned smmuOk) {
+static int yudi_wifi_launch_delayed(unsigned smmuOk, unsigned delaySec) {
     if (__atomic_exchange_n(&gWifiStarted, 1u, __ATOMIC_ACQ_REL)) return 0;
     gWifi.smmuApproved = smmuOk ? 1u : 0u;
     thread_t th = nullptr;
-    if (kernel_thread_start(wifiWorker, nullptr, &th) != KERN_SUCCESS) {
+    if (kernel_thread_start(wifiWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(delaySec)), &th) != KERN_SUCCESS) {
         __atomic_store_n(&gWifiStarted, 0u, __ATOMIC_RELEASE);
         return -5;
     }
     thread_deallocate(th);
     return 0;
+}
+
+extern "C" int yudi_wifi_launch(unsigned smmuOk) {
+    return yudi_wifi_launch_delayed(smmuOk, 0u);
 }
 
 extern "C" int yudi_wifi_status_text(char *out, size_t cap) {
@@ -1087,8 +1103,9 @@ extern "C" int yudi_wifi_status_text(char *out, size_t cap) {
 }
 
 extern "C" void sheng_wifi_probe(void) {
-    unsigned enabled = 0, smmuOk = 0;
+    unsigned enabled = 0, smmuOk = 0, delaySec = 25u;
     if (!PE_parse_boot_argn("wifi", &enabled, sizeof enabled) || enabled != 1) return;
     (void)PE_parse_boot_argn("wifi-smmu", &smmuOk, sizeof smmuOk);
-    (void)yudi_wifi_launch(smmuOk);
+    (void)PE_parse_boot_argn("wifi-delay", &delaySec, sizeof delaySec);
+    (void)yudi_wifi_launch_delayed(smmuOk, delaySec);
 }
