@@ -149,48 +149,56 @@ jobs:
             fi
           fi
 
-          # Ensure glslangValidator (TUNA bottle if missing — required by Mesa meson.build:739)
-          if ! command -v glslangValidator >/dev/null 2>&1; then
-            echo "Installing glslang from TUNA bottle..."
-            GLSL_URL=$(python3 - <<'PY'
-          import json, urllib.request
-          info = json.loads(urllib.request.urlopen("https://formulae.brew.sh/api/formula/glslang.json", timeout=20).read())
+          # Ensure glslangValidator + spirv-tools runtime dylibs (TUNA bottles — required by Mesa meson.build:739)
+          if ! "$TOOLS/glslang/bin/glslangValidator" --version >/dev/null 2>&1; then
+            echo "Installing glslang + spirv-tools from TUNA bottles..."
+            rm -rf "$TOOLS/glslang" && mkdir -p "$TOOLS/glslang/lib" "$TOOLS/glslang/bin"
+            for formula in glslang spirv-tools; do
+              F_URL=$(python3 - "$formula" <<'PY'
+          import json, sys, urllib.request
+          f = sys.argv[1]
+          info = json.loads(urllib.request.urlopen(f"https://formulae.brew.sh/api/formula/{f}.json", timeout=20).read())
           files = info["bottle"]["stable"]["files"]
           for tag in ("arm64_tahoe", "arm64_sequoia", "arm64_sonoma"):
               if tag in files:
                   ver = info["versions"]["stable"]
-                  print(f"https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/glslang-{ver}.{tag}.bottle.tar.gz")
+                  print(f"https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/{f}-{ver}.{tag}.bottle.tar.gz")
                   break
           PY
-            )
-            if [ -n "$GLSL_URL" ]; then
-              rm -rf "$TOOLS/glslang" && mkdir -p "$TOOLS/glslang"
-              curl -fL --connect-timeout 10 --max-time 180 "$GLSL_URL" -o /tmp/glslang.tgz
-              tar -xzf /tmp/glslang.tgz --strip-components=2 -C "$TOOLS/glslang"
-              rm -f /tmp/glslang.tgz
-              for f in "$TOOLS/glslang/lib/"*.dylib "$TOOLS/glslang/bin/"*; do
-                [ -f "$f" ] && [ ! -L "$f" ] || continue
-                chmod u+w "$f" 2>/dev/null || true
-                b=$(basename "$f")
-                [[ "$f" == */lib/* ]] && install_name_tool -id "@loader_path/$b" "$f" 2>/dev/null || true
-                [[ "$f" == */bin/* ]] && install_name_tool -add_rpath "@loader_path/../lib" "$f" 2>/dev/null || true
-                for dep in $(otool -L "$f" | awk '/@@HOMEBREW_PREFIX@@|@@HOMEBREW_CELLAR@@|\/opt\/homebrew\//{print $1}'); do
-                  db=$(basename "$dep")
-                  if [ -e "$TOOLS/glslang/lib/$db" ]; then
-                    if [[ "$f" == */bin/* ]]; then
-                      install_name_tool -change "$dep" "@loader_path/../lib/$db" "$f" 2>/dev/null || true
-                    else
-                      install_name_tool -change "$dep" "@loader_path/$db" "$f" 2>/dev/null || true
-                    fi
+              )
+              if [ -n "$F_URL" ]; then
+                rm -rf /tmp/brew-glsl && mkdir -p /tmp/brew-glsl
+                curl -fL --connect-timeout 10 --max-time 180 "$F_URL" -o /tmp/brew-glsl.tgz
+                tar -xzf /tmp/brew-glsl.tgz --strip-components=2 -C /tmp/brew-glsl
+                cp -a /tmp/brew-glsl/lib/*.dylib "$TOOLS/glslang/lib/" 2>/dev/null || true
+                if [ "$formula" = "glslang" ]; then
+                  cp -a /tmp/brew-glsl/bin/* "$TOOLS/glslang/bin/" 2>/dev/null || true
+                fi
+                rm -rf /tmp/brew-glsl /tmp/brew-glsl.tgz
+              fi
+            done
+            for f in "$TOOLS/glslang/lib/"*.dylib "$TOOLS/glslang/bin/"*; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              chmod u+w "$f" 2>/dev/null || true
+              b=$(basename "$f")
+              [[ "$f" == */lib/* ]] && install_name_tool -id "@loader_path/$b" "$f" 2>/dev/null || true
+              [[ "$f" == */bin/* ]] && install_name_tool -add_rpath "@loader_path/../lib" "$f" 2>/dev/null || true
+              for dep in $(otool -L "$f" | awk '/@@HOMEBREW_PREFIX@@|@@HOMEBREW_CELLAR@@|\/opt\/homebrew\//{print $1}'); do
+                db=$(basename "$dep")
+                if [ -e "$TOOLS/glslang/lib/$db" ]; then
+                  if [[ "$f" == */bin/* ]]; then
+                    install_name_tool -change "$dep" "@loader_path/../lib/$db" "$f" 2>/dev/null || true
+                  else
+                    install_name_tool -change "$dep" "@loader_path/$db" "$f" 2>/dev/null || true
                   fi
-                done
-                codesign --force --sign - "$f" 2>/dev/null || true
+                fi
               done
-              ln -sf "$TOOLS/glslang/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
-              [ -x "$TOOLS/glslang/bin/glslang" ] && ln -sf "$TOOLS/glslang/bin/glslang" "$TOOLS/bin/glslang"
-            fi
+              codesign --force --sign - "$f" 2>/dev/null || true
+            done
+            ln -sf "$TOOLS/glslang/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
+            [ -x "$TOOLS/glslang/bin/glslang" ] && ln -sf "$TOOLS/glslang/bin/glslang" "$TOOLS/bin/glslang"
           fi
-          glslangValidator --version | head -n 2 || true
+          glslangValidator --version | head -n 3
 
           # Probe git mirror (fast CN mirrors first)
           for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
