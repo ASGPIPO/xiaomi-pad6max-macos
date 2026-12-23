@@ -108,8 +108,6 @@ jobs:
               if [ -n "$FOUND_MIRROR" ]; then
                 echo "GH_MIRROR=$FOUND_MIRROR" >> "$GITHUB_ENV"
                 export GH_MIRROR="$FOUND_MIRROR"
-                git config --global --unset-all "url.${FOUND_MIRROR}https://github.com/.insteadOf" 2>/dev/null || true
-                git config --global "url.${FOUND_MIRROR}https://github.com/.insteadOf" "https://github.com/"
                 # Install lightweight urllib mirror shim for raw.githubusercontent.com / codeload.github.com (used by ./unixnu fetch)
                 mkdir -p "$HOME/yudi-tools/py-mirror"
                 cat > "$HOME/yudi-tools/py-mirror/sitecustomize.py" <<'PYSHIM'
@@ -134,9 +132,36 @@ jobs:
                 echo "PYTHONPATH=$HOME/yudi-tools/py-mirror" >> "$GITHUB_ENV"
                 export PYTHONPATH="$HOME/yudi-tools/py-mirror"
               else
-                echo "WARN: No mirror responded; proceeding direct"
+                echo "WARN: No asset mirror responded; proceeding direct"
                 echo "GH_MIRROR=" >> "$GITHUB_ENV"
               fi
+            fi
+
+            # Separately probe git clone/ls-remote mirror (gh-proxy.org serves files but returns 403 on git-upload-pack!)
+            for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+              git config --global --unset-all "$k" 2>/dev/null || true
+            done
+            FOUND_GIT_PREFIX=""
+            for gp in \
+              "https://github.com/" \
+              "https://ghfast.top/https://github.com/" \
+              "https://kkgithub.com/" \
+              "https://hk.gh-proxy.com/https://github.com/" \
+              "https://ghproxy.net/https://github.com/" \
+              "https://bgithub.xyz/" \
+              "https://gitclone.com/github.com/"; do
+              echo "Probing git mirror: $gp"
+              if GIT_TERMINAL_PROMPT=0 curl -sf --connect-timeout 5 --max-time 10 "${gp}UniXNU/UniXNU.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+                FOUND_GIT_PREFIX="$gp"
+                echo "Verified working git prefix: $FOUND_GIT_PREFIX"
+                break
+              fi
+            done
+            if [ -n "$FOUND_GIT_PREFIX" ] && [ "$FOUND_GIT_PREFIX" != "https://github.com/" ]; then
+              git config --global "url.${FOUND_GIT_PREFIX}.insteadOf" "https://github.com/"
+              echo "GIT_MIRROR_PREFIX=$FOUND_GIT_PREFIX" >> "$GITHUB_ENV"
+            else
+              echo "GIT_MIRROR_PREFIX=https://github.com/" >> "$GITHUB_ENV"
             fi
           fi
 
@@ -380,9 +405,12 @@ jobs:
           git -C UniXNU-sheng checkout --force "$SHENG_SHA"
           git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi
 
-          # 4. Linux v7.0 ath11k sources (cached permanently on NVMe)
-          if [ ! -d linux-ath11k/.git ]; then
-            git clone --depth 1 --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
+          # 4. Linux v7.0 ath11k sources (sparse checkout — only drivers/net/wireless/ath/ath11k, ~3s via TUNA mirror)
+          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ]; then
+            rm -rf linux-ath11k
+            (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k \
+              || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k)
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k
           fi
 
           if [ "${{ inputs.clean_build }}" = "true" ]; then
