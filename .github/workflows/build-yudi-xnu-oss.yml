@@ -344,6 +344,24 @@ jobs:
                "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n"),
               ("    IOSleep(10000);\n    native_gpu_power_stage = 1;",
                "    IOSleep(2000);\n    native_gpu_power_stage = 1;"),
+              ("    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+               "    accelerator->registerService();",
+               "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+               "    accelerator->setProperty(\"model\", \"Adreno 730\");\n"
+               "    accelerator->setProperty(\"gpu-core-count\", 4, 32);\n"
+               "    IOService *gpuNode = new IOService;\n"
+               "    if (gpuNode && gpuNode->init()) {\n"
+               "        gpuNode->setName(\"sgx\");\n"
+               "        if (gpuNode->attach(attachParent)) attachParent = gpuNode;\n"
+               "    }\n"
+               "    const bool gpuNodeUp = (attachParent == gpuNode);\n"
+               "    OSSafeReleaseNULL(gpuNode);\n"
+               "#endif\n"
+               "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+               "    accelerator->registerService();\n"
+               "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+               "    if (gpuNodeUp) attachParent->registerService();\n"
+               "#endif"),
               ("    if (bootArg(\"gpu-metal\", 0) == 1) publishMetal();",
                "    if (bootArg(\"gpu-metal\", 0) == 1) { publishMetal(); IOLog(\"[YUDI-GPU-METAL] st=%u kx=%x err=%x reg=%u\\n\", (unsigned)gMetalStage, (unsigned)gMetalKext, (unsigned)gMetalStatus, (unsigned)gMetalRegistered); }"),
               ("uint32_t gpuFsr() {",

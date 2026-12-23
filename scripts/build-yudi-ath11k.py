@@ -143,8 +143,14 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     )
     # Linux v7.0 ath11k implements .bss_info_changed (NOT .link_info_changed or .vif_cfg_changed,
     # which are ath12k MLO-only ops and NULL in ath11k_ops -> EL1 NULL jump panic on join!).
-    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved.
+    # Also raise IE_MAX from 384 to 1024 so 5GHz HT/VHT/HE elements after vendor IEs are preserved,
+    # while clamping nw_wifi_bss_get() to sizeof(o->ie) (384 B) so callers with struct nw_bss_info
+    # on their kernel stack never overflow!
     sta = sta.replace('#define IE_MAX 384', '#define IE_MAX 1024')
+    old_bss_copy = 'o->ie_len = b->ie_len; memcpy(o->ie, b->ie, b->ie_len);'
+    new_bss_copy = 'u16 n = b->ie_len <= sizeof(o->ie) ? b->ie_len : (u16)sizeof(o->ie); o->ie_len = n; memcpy(o->ie, b->ie, n);'
+    assert old_bss_copy in sta, 'nw_sta.c missing nw_wifi_bss_get ie copy'
+    sta = sta.replace(old_bss_copy, new_bss_copy, 1)
     sta_helper = (
         'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
         'struct ieee80211_bss_conf *conf, u64 changed) {\n'

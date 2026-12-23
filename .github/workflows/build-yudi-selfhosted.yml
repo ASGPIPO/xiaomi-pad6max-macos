@@ -216,12 +216,29 @@ jobs:
 
             # 4. Prebuilt LLVM ARM64 (for llvm-objcopy, llvm-objdump, llvm-nm, ld.lld — do NOT shadow Apple clang!)
             if [ ! -x "$TOOLS/llvm/bin/llvm-objcopy" ]; then
-              echo "Installing official LLVM 23.1.5 macOS ARM64..."
-              LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-macOS-ARM64.tar.xz"
-              dl_gh "$LLVM_URL" /tmp/llvm.tar.xz
-              rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
-              tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
-              rm -f /tmp/llvm.tar.xz
+              echo "Installing LLVM 23.1.8 macOS ARM64 bottle from Tsinghua TUNA CDN..."
+              TUNA_LLVM="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/llvm-23.1.8.arm64_tahoe.bottle.tar.gz"
+              if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 200000 "$TUNA_LLVM" -o /tmp/llvm.tar.gz; then
+                rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
+                tar -xzf /tmp/llvm.tar.gz --strip-components=2 -C "$TOOLS/llvm"
+                rm -f /tmp/llvm.tar.gz
+              else
+                rm -f /tmp/llvm.tar.gz
+                LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-macOS-ARM64.tar.xz"
+                dl_gh "$LLVM_URL" /tmp/llvm.tar.xz
+                rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
+                tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
+                rm -f /tmp/llvm.tar.xz
+              fi
+              # Ensure relocatable @loader_path/../lib works outside /opt/homebrew
+              if ! "$TOOLS/llvm/bin/llvm-objcopy" --version >/dev/null 2>&1; then
+                install_name_tool -add_rpath "@loader_path/../lib" "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
+                for dep in $(otool -L "$TOOLS/llvm/bin/llvm-objcopy" | awk '/@@HOMEBREW_PREFIX@@/{print $1}'); do
+                  base=$(basename "$dep")
+                  [ -f "$TOOLS/llvm/lib/$base" ] && install_name_tool -change "$dep" "@loader_path/../lib/$base" "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
+                done
+                codesign --force --sign - "$TOOLS/llvm/bin/llvm-objcopy" 2>/dev/null || true
+              fi
             fi
             for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as ld.lld lld-link; do
               [ -x "$TOOLS/llvm/bin/$t" ] && ln -sf "$TOOLS/llvm/bin/$t" "$TOOLS/bin/$t"
@@ -539,6 +556,24 @@ jobs:
                "void setRow(unsigned slot, const char *text) {\n    IOLog(\"[YUDI-GPU r%u] %s\\n\", slot, text);\n"),
               ("    IOSleep(10000);\n    native_gpu_power_stage = 1;",
                "    IOSleep(2000);\n    native_gpu_power_stage = 1;"),
+              ("    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+               "    accelerator->registerService();",
+               "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+               "    accelerator->setProperty(\"model\", \"Adreno 730\");\n"
+               "    accelerator->setProperty(\"gpu-core-count\", 4, 32);\n"
+               "    IOService *gpuNode = new IOService;\n"
+               "    if (gpuNode && gpuNode->init()) {\n"
+               "        gpuNode->setName(\"sgx\");\n"
+               "        if (gpuNode->attach(attachParent)) attachParent = gpuNode;\n"
+               "    }\n"
+               "    const bool gpuNodeUp = (attachParent == gpuNode);\n"
+               "    OSSafeReleaseNULL(gpuNode);\n"
+               "#endif\n"
+               "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+               "    accelerator->registerService();\n"
+               "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+               "    if (gpuNodeUp) attachParent->registerService();\n"
+               "#endif"),
               ("    if (bootArg(\"gpu-metal\", 0) == 1) publishMetal();",
                "    if (bootArg(\"gpu-metal\", 0) == 1) { publishMetal(); IOLog(\"[YUDI-GPU-METAL] st=%u kx=%x err=%x reg=%u\\n\", (unsigned)gMetalStage, (unsigned)gMetalKext, (unsigned)gMetalStatus, (unsigned)gMetalRegistered); }"),
               ("uint32_t gpuFsr() {",

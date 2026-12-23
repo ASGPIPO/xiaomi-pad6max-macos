@@ -48,8 +48,7 @@ DEFAULT_KERNEL_ARGS = (
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 "
     "gpu-power=9 gpu-ttbr=1 gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 "
-    "ci-mps=0 ca-triple-buffer=1 buttons=1 yudi-auto-delay=75 platform-sleep=1 "
-    "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,Weather,WeatherWidget"
+    "ci-mps=0 ca-triple-buffer=1 buttons=1 yudi-auto-delay=75 platform-sleep=1"
 )
 
 
@@ -90,6 +89,8 @@ def download_from_ci(run_id: str, dest_dir: Path) -> Path:
 
 
 def prelink_kernel(unprelinked: Path, out_macho: Path) -> None:
+    if out_macho.exists():
+        out_macho.unlink()
     py = str(PY312 if PY312.is_file() else sys.executable)
     run([
         py,
@@ -267,22 +268,25 @@ def main() -> int:
     ap.add_argument("--kernel-args", default=DEFAULT_KERNEL_ARGS)
     ap.add_argument("--page-size", type=int, default=4096, choices=(4096, 16384))
     ap.add_argument("--no-boot", action="store_true", help="Build, pack, and gatekeep only (do not reboot tablet)")
+    ap.add_argument("--reuse-prelinked", action="store_true", help="Reuse existing stage_dir/kernel.macho instead of re-running XnuPrelink")
     ap.add_argument("--timeout", type=int, default=115, help="Seconds to wait for SSH before auto-rollback")
     ap.add_argument("--fallback-dir", type=Path, default=DEFAULT_FALLBACK_DIR)
     args = ap.parse_args()
 
     stage_dir = SCRATCH / "assets/flashable-26C5035r" / args.stage
     stage_dir.mkdir(parents=True, exist_ok=True)
-
-    if args.unprelinked:
-        unpre = args.unprelinked
-    elif args.run_id:
-        unpre = download_from_ci(args.run_id, stage_dir / "ci-download")
-    else:
-        raise SystemExit("Must pass --run-id or --unprelinked")
-
     kernel_macho = stage_dir / "kernel.macho"
-    prelink_kernel(unpre, kernel_macho)
+
+    if args.reuse_prelinked and kernel_macho.is_file():
+        print(f"Reusing existing prelinked {kernel_macho}")
+    else:
+        if args.unprelinked:
+            unpre = args.unprelinked
+        elif args.run_id:
+            unpre = download_from_ci(args.run_id, stage_dir / "ci-download")
+        else:
+            raise SystemExit("Must pass --run-id or --unprelinked")
+        prelink_kernel(unpre, kernel_macho)
     pack_boot_image(stage_dir, kernel_macho, args.adt, args.kernel_args, page_size=args.page_size)
 
     gate_cmd = [str(REPO_DIR / "scripts/verify_and_boot_yudi.sh"), str(stage_dir)]
