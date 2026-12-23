@@ -137,19 +137,23 @@ jobs:
               fi
             fi
 
-            # Separately probe git clone/ls-remote mirror (gh-proxy.org serves files but returns 403 on git-upload-pack!)
+            # Separately probe git clone/ls-remote mirror — try fast CN mirrors FIRST because direct github.com
+            # often answers tiny info/refs in CN then gets TCP-RST mid-pack on 60+ MB repos like apple/xnu!
             for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
               git config --global --unset-all "$k" 2>/dev/null || true
             done
+            git config --global http.version HTTP/1.1
+            git config --global http.postBuffer 524288000
+            git config --global http.lowSpeedLimit 20000
+            git config --global http.lowSpeedTime 30
             FOUND_GIT_PREFIX=""
             for gp in \
-              "https://github.com/" \
-              "https://ghfast.top/https://github.com/" \
               "https://kkgithub.com/" \
+              "https://ghfast.top/https://github.com/" \
               "https://hk.gh-proxy.com/https://github.com/" \
               "https://ghproxy.net/https://github.com/" \
               "https://bgithub.xyz/" \
-              "https://gitclone.com/github.com/"; do
+              "https://github.com/"; do
               echo "Probing git mirror: $gp"
               if GIT_TERMINAL_PROMPT=0 curl -sf --connect-timeout 5 --max-time 10 "${gp}UniXNU/UniXNU.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
                 FOUND_GIT_PREFIX="$gp"
@@ -479,7 +483,31 @@ jobs:
           cd "$WS_ROOT/UniXNU"
           python3 "$WS_ROOT/yudi-port-lab/scripts/patch_unixnu_sm8475.py" --unixnu "$WS_ROOT/UniXNU" --mode pre-fetch
           ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
-          ./unixnu fetch --os macos-27
+          # Fetch only kernel feeds (skip huge edk2/mu_basecore) and rotate git mirrors on transient RST/429
+          KERNEL_FEEDS="xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550"
+          FETCH_OK=0
+          for gp in \
+            "${GIT_MIRROR_PREFIX:-https://kkgithub.com/}" \
+            "https://kkgithub.com/" \
+            "https://ghfast.top/https://github.com/" \
+            "https://hk.gh-proxy.com/https://github.com/" \
+            "https://ghproxy.net/https://github.com/" \
+            "https://github.com/"; do
+            for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+              git config --global --unset-all "$k" 2>/dev/null || true
+            done
+            if [ "$gp" != "https://github.com/" ]; then
+              git config --global "url.${gp}.insteadOf" "https://github.com/"
+            fi
+            echo "=== ./unixnu fetch via $gp ==="
+            if ./unixnu fetch --os macos-27 $KERNEL_FEEDS; then
+              FETCH_OK=1
+              break
+            fi
+            echo "WARN: fetch failed via $gp; trying next mirror..."
+            sleep 5
+          done
+          [ "$FETCH_OK" -eq 1 ] || { echo "ERROR: all git mirrors failed during ./unixnu fetch"; exit 1; }
           python3 "$WS_ROOT/yudi-port-lab/scripts/patch_unixnu_sm8475.py" --unixnu "$WS_ROOT/UniXNU" --mode post-fetch
 
       - name: Compile XNU 12377.121.6 kernel (--skip-prelink)

@@ -149,11 +149,13 @@ jobs:
             fi
           fi
 
-          # Probe git mirror just like build-yudi-selfhosted.yml
+          # Probe git mirror (fast CN mirrors first)
           for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
             git config --global --unset-all "$k" 2>/dev/null || true
           done
-          for gp in "https://github.com/" "https://ghfast.top/https://github.com/" "https://kkgithub.com/" "https://hk.gh-proxy.com/https://github.com/" "https://ghproxy.net/https://github.com/"; do
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          for gp in "https://kkgithub.com/" "https://ghfast.top/https://github.com/" "https://hk.gh-proxy.com/https://github.com/" "https://ghproxy.net/https://github.com/" "https://github.com/"; do
             if GIT_TERMINAL_PROMPT=0 curl -sf --connect-timeout 5 --max-time 10 "${gp}UniXNU/UniXNU.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
               if [ "$gp" != "https://github.com/" ]; then
                 git config --global "url.${gp}.insteadOf" "https://github.com/"
@@ -181,10 +183,11 @@ jobs:
           git -C yudi-port-lab checkout --force "${GITHUB_SHA}"
           git -C yudi-port-lab clean -fdx
 
-          # Reset NativeMetal & adreno-compiler-inputs in shared UniXNU checkout cleanly before patching
+          # Ensure NativeMetal submodule is checked out, then reset cleanly before patching
           git -C UniXNU checkout -- scripts/data/adreno-compiler-inputs.json || true
           rm -f UniXNU/patches/mesa/yudi-a730-errata.patch
-          git -C UniXNU/drivers/NativeMetal checkout -- .
+          git -C UniXNU submodule update --init --recursive -- drivers/NativeMetal
+          git -C UniXNU/drivers/NativeMetal reset --hard HEAD
           git -C UniXNU/drivers/NativeMetal clean -fd
           echo "NativeMetal HEAD: $(git -C UniXNU/drivers/NativeMetal log --oneline -n 1)"
 
