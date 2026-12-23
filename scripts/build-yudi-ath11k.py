@@ -218,6 +218,56 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert 'g_ops->link_info_changed(' in sta and 'g_ops->vif_cfg_changed(' in sta
     sta = sta.replace('g_ops->link_info_changed(', 'yudi_link_info_changed(')
     sta = sta.replace('g_ops->vif_cfg_changed(', 'yudi_vif_cfg_changed(')
+    # 802.11n/ac Block Ack (ADDBA Request / DELBA) support so the 5GHz AP enables
+    # A-MPDU RX aggregation instead of throttling downloads to unaggregated single MPDUs!
+    addba_anchor = '  if ((ieee80211_is_deauth(m->frame_control) || ieee80211_is_disassoc(m->frame_control)) && C.state >= NW_STA_AUTH) {'
+    addba_handler = (
+        '  if (ieee80211_is_action(m->frame_control) && C.state == NW_STA_UP && C.sta && skb->len >= 26) {\n'
+        '    const u8 *act = skb->data + 24;\n'
+        '    if (act[0] == 3u && act[1] == 0u && skb->len >= 33) { /* WLAN_CATEGORY_BACK / ADDBA_REQ */\n'
+        '      u8 dialog = act[2];\n'
+        '      u16 capab = (u16)act[3] | ((u16)act[4] << 8);\n'
+        '      u16 timeout = (u16)act[5] | ((u16)act[6] << 8);\n'
+        '      u16 ssn = (u16)(((u16)act[7] | ((u16)act[8] << 8)) >> 4);\n'
+        '      u16 tid = (capab >> 2) & 0xfu;\n'
+        '      u16 buf = (capab >> 6) & 0x3ffu;\n'
+        '      if (buf == 0u || buf > 64u) buf = 64u;\n'
+        '      int rc = -EOPNOTSUPP;\n'
+        '      if (g_ops->ampdu_action) {\n'
+        '        struct ieee80211_ampdu_params ap;\n'
+        '        memset(&ap, 0, sizeof ap);\n'
+        '        ap.action = IEEE80211_AMPDU_RX_START;\n'
+        '        ap.sta = C.sta; ap.tid = tid; ap.ssn = ssn; ap.buf_size = buf;\n'
+        '        ap.amsdu = (capab & 1u) != 0u; ap.timeout = timeout;\n'
+        '        rc = g_ops->ampdu_action(g_hw, g_vif, &ap);\n'
+        '      }\n'
+        '      lx_log(6, "wifi: addba tid %u buf %u ssn %u rc %d", tid, buf, ssn, rc);\n'
+        '      struct sk_buff *resp = new_frame(64);\n'
+        '      if (resp) {\n'
+        '        mgmt_header(resp, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION);\n'
+        '        u8 *p = skb_put(resp, 9);\n'
+        '        u16 status = (rc == 0) ? 0u : 37u;\n'
+        '        u16 rcap = (u16)((capab & 0x3fu) | ((buf & 0x3ffu) << 6));\n'
+        '        p[0] = 3u; p[1] = 1u; p[2] = dialog;\n'
+        '        p[3] = (u8)(status & 0xffu); p[4] = (u8)(status >> 8);\n'
+        '        p[5] = (u8)(rcap & 0xffu); p[6] = (u8)(rcap >> 8);\n'
+        '        p[7] = (u8)(timeout & 0xffu); p[8] = (u8)(timeout >> 8);\n'
+        '        tx_frame(resp);\n'
+        '      }\n'
+        '      return;\n'
+        '    } else if (act[0] == 3u && act[1] == 2u && skb->len >= 30 && g_ops->ampdu_action) { /* DELBA */\n'
+        '      u16 dparam = (u16)act[2] | ((u16)act[3] << 8);\n'
+        '      struct ieee80211_ampdu_params ap;\n'
+        '      memset(&ap, 0, sizeof ap);\n'
+        '      ap.action = IEEE80211_AMPDU_RX_STOP;\n'
+        '      ap.sta = C.sta; ap.tid = (dparam >> 12) & 0xfu;\n'
+        '      (void)g_ops->ampdu_action(g_hw, g_vif, &ap);\n'
+        '      return;\n'
+        '    }\n'
+        '  }\n'
+    )
+    assert addba_anchor in sta, 'nw_sta.c missing deauth/disassoc anchor for ADDBA'
+    sta = sta.replace(addba_anchor, addba_handler + addba_anchor, 1)
     (out / 'nw_sta_yudi.c').write_text(sta)
 
     pinned = out / 'pinned'

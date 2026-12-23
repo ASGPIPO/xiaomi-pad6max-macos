@@ -888,6 +888,25 @@ compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o')
 compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgeneral-regs-only',))
 compile_cpp(KITS / 'ButtonProbe.cpp', HID_OUT / 'ButtonProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
 
+# SM8475 (yudi) Platform Deep Sleep (lid GPIO 10 + power key SPMI PDC pin 1 / SPI 481).
+# capep.dts pinctrl@f000000: 210 GPIOs, summary SPI 208 (0xd0), qcom,gpios-reserved = 28..31 AND 36..39.
+SLEEP_OUT = OUT / 'yudi-sleep'
+SLEEP_OUT.mkdir(parents=True, exist_ok=True)
+sleep_h = (KITS / 'ShengSleep.h').read_text()
+require('#define SHENG_SLEEP_LID_GPIO 171u' in sleep_h, 'ShengSleep.h missing SHENG_SLEEP_LID_GPIO 171u')
+require('!(gpio >= SHENG_SLEEP_RESERVED_FIRST && gpio < SHENG_SLEEP_RESERVED_FIRST + SHENG_SLEEP_RESERVED_COUNT);' in sleep_h,
+        'ShengSleep.h missing sheng_sleep_pin_usable reserved check')
+sleep_h = sleep_h.replace('#define SHENG_SLEEP_LID_GPIO 171u', '#define SHENG_SLEEP_LID_GPIO 10u', 1)
+sleep_h = sleep_h.replace(
+    '!(gpio >= SHENG_SLEEP_RESERVED_FIRST && gpio < SHENG_SLEEP_RESERVED_FIRST + SHENG_SLEEP_RESERVED_COUNT);',
+    '!(gpio >= 28u && gpio < 32u) && !(gpio >= SHENG_SLEEP_RESERVED_FIRST && gpio < SHENG_SLEEP_RESERVED_FIRST + SHENG_SLEEP_RESERVED_COUNT);',
+    1,
+)
+(SLEEP_OUT / 'ShengSleep.h').write_text(sleep_h)
+compile_cpp(KITS / 'ShengSleep.cpp', SLEEP_OUT / 'ShengSleep.o',
+            ('-I', str(SLEEP_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
+print('Sleep: compiled SM8475 ShengSleep.o (lid GPIO 10, reserved GPIOs 28..31 & 36..39 skipped)')
+
 touch_fw_path = DEVICE / 'firmware/novatek/novatek_nt36532_m80_fw_csot.bin'
 if os.environ.get('YUDI_PLACEHOLDER_FW') == '1' and not touch_fw_path.is_file():
     touch_fw_bytes = b'YUDI_OSS_PLACEHOLDER_NVT_245760!' + b'\x00' * (245760 - 32)
@@ -1314,7 +1333,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
-     HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', HID_OUT / 'NvtFirmware.o',
+     HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', BL_OUT / 'YudiPanelEsd.o', bl_late,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',

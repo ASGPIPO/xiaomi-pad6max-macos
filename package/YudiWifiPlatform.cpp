@@ -52,6 +52,7 @@ boolean_t pmap_valid_page(ppnum_t);
 void pmap_set_cache_attributes(ppnum_t, unsigned int);
 unsigned int pmap_cache_attributes(ppnum_t);
 kern_return_t clear_wait(thread_t, wait_result_t);
+int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
 int nw_wifi_firmware_error(void);
@@ -80,11 +81,13 @@ constexpr uint32_t kMsiAddrHi = 0x824u;
 constexpr uint32_t kMsiEnable = 0x828u;
 constexpr uint32_t kMsiMask   = 0x82cu;
 constexpr uint32_t kMsiStatus = 0x830u;
+constexpr uint32_t kMsiSpi    = 141u;
 constexpr uint32_t kParfMsi0  = 1u << 23;
 #endif
 constexpr size_t   kArenaBytes = 64u * 1024u * 1024u;
 constexpr size_t   kTableBytes = 512u * 1024u;
 constexpr unsigned kArenaBlocks = 32768u;
+constexpr unsigned kDmaCacheMax = 256u;
 constexpr uint16_t kWifiSid   = 0x1c01u;
 constexpr unsigned kFwCacheMax = 8u;
 
@@ -145,6 +148,11 @@ struct DmaBlock {
     bool used;
 };
 
+struct DmaCacheSlot {
+    uint32_t at;
+    uint32_t bytes;
+};
+
 // Trivial POD state — zero global constructors/destructors!
 struct YudiWifiState {
     RawWin gcc, tlmm, parf, phy, dbi, atu, cfg, bar, smmu, rsc, db;
@@ -155,7 +163,9 @@ struct YudiWifiState {
     uint8_t *arenaVa;
     uint64_t tablePa, msiPa, cbOffset;
     unsigned pcieCap, msiCap;
-    volatile uint32_t stopped, wake, msiArrivals, msiPending;
+    volatile uint32_t stopped, wake, msiArrivals, msiPending, msiIrqHits;
+    volatile bool msiAttached;
+    uint32_t msiEmpty;
     bool dmaOwned, hostMmioReady, classesLoaded;
     uint32_t smmuApproved;
     uint64_t initDeadline;
@@ -163,6 +173,8 @@ struct YudiWifiState {
     IOLock *dmaLock;
     unsigned blockCount;
     unsigned dmaFailures;
+    DmaCacheSlot dmaCache[kDmaCacheMax];
+    unsigned dmaCacheCount;
     FwCacheEntry fwCache[kFwCacheMax];
     unsigned fwCacheCount;
     char macLine[40];
@@ -733,6 +745,35 @@ int fwGet(const char *path, const uint8_t **data, size_t *size) {
 }
 
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
+void dmaReleaseIndexLocked(unsigned i) {
+    gWifi.blocks[i].used = false;
+    if (i + 1u < gWifi.blockCount && !gWifi.blocks[i + 1u].used) {
+        gWifi.blocks[i].bytes += gWifi.blocks[i + 1u].bytes;
+        memmove(gWifi.blocks + i + 1u, gWifi.blocks + i + 2u, (gWifi.blockCount - i - 2u) * sizeof(DmaBlock));
+        --gWifi.blockCount;
+    }
+    if (i && !gWifi.blocks[i - 1u].used) {
+        gWifi.blocks[i - 1u].bytes += gWifi.blocks[i].bytes;
+        memmove(gWifi.blocks + i, gWifi.blocks + i + 1u, (gWifi.blockCount - i - 1u) * sizeof(DmaBlock));
+        --gWifi.blockCount;
+    }
+}
+
+void dmaFlushCacheLocked() {
+    while (gWifi.dmaCacheCount > 0u) {
+        const uint32_t off = gWifi.dmaCache[--gWifi.dmaCacheCount].at;
+        unsigned lo = 0, hi = gWifi.blockCount;
+        while (lo < hi) {
+            const unsigned mid = lo + ((hi - lo) >> 1);
+            if (gWifi.blocks[mid].at < off) lo = mid + 1u;
+            else hi = mid;
+        }
+        if (lo < gWifi.blockCount && gWifi.blocks[lo].at == off && gWifi.blocks[lo].used) {
+            dmaReleaseIndexLocked(lo);
+        }
+    }
+}
+
 void *dmaAlloc(size_t n, uint64_t *bus) {
     if (!gWifi.blocks || !bus || !n || n > kArenaBytes) return nullptr;
     n = (n + 63u) & ~size_t(63u);
@@ -740,24 +781,42 @@ void *dmaAlloc(size_t n, uint64_t *bus) {
     uint32_t align = 64u;
     if (n >= 4096u) { align = 4096u; while (align < n && align < (2u * 1024u * 1024u)) align <<= 1; }
     if (gWifi.dmaLock) IOLockLock(gWifi.dmaLock);
+    // O(1) hot-buffer slab fast path (avoids scanning ~15K blocks + 180KB memmove on RX/TX refills)
+    if (n <= 8192u && gWifi.dmaCacheCount > 0u) {
+        for (unsigned k = gWifi.dmaCacheCount; k > 0u; --k) {
+            const DmaCacheSlot s = gWifi.dmaCache[k - 1u];
+            if (s.bytes == (uint32_t)n && (((kIova + 4096u + s.at) & (align - 1u)) == 0u)) {
+                gWifi.dmaCache[k - 1u] = gWifi.dmaCache[--gWifi.dmaCacheCount];
+                *bus = kIova + 4096u + s.at;
+                void *fast = gWifi.arenaVa + s.at;
+                if (gWifi.dmaLock) IOLockUnlock(gWifi.dmaLock);
+                bzero(fast, n);
+                return fast;
+            }
+        }
+    }
     void *result = nullptr;
-    for (unsigned i = 0; i < gWifi.blockCount; ++i) {
-        const DmaBlock b = gWifi.blocks[i];
-        if (b.used) continue;
-        const uint64_t addr = kIova + 4096u + b.at;
-        const uint32_t pad = (uint32_t)((-addr) & (align - 1u));
-        if (n > b.bytes || pad > b.bytes - n) continue;
-        const unsigned extra = (pad ? 1u : 0u) + (b.bytes > pad + n ? 1u : 0u);
-        if (gWifi.blockCount + extra > kArenaBlocks) continue;
-        memmove(gWifi.blocks + i + extra, gWifi.blocks + i, (gWifi.blockCount - i) * sizeof(DmaBlock));
-        gWifi.blockCount += extra;
-        unsigned at = i;
-        if (pad) gWifi.blocks[at++] = {b.at, pad, false};
-        gWifi.blocks[at] = {b.at + pad, (uint32_t)n, true};
-        if (b.bytes > pad + n) gWifi.blocks[at + 1] = {b.at + pad + (uint32_t)n, b.bytes - pad - (uint32_t)n, false};
-        *bus = kIova + 4096u + b.at + pad;
-        result = gWifi.arenaVa + b.at + pad;
-        break;
+    for (unsigned attempt = 0; attempt < 2u && !result; ++attempt) {
+        for (unsigned i = 0; i < gWifi.blockCount; ++i) {
+            const DmaBlock b = gWifi.blocks[i];
+            if (b.used) continue;
+            const uint64_t addr = kIova + 4096u + b.at;
+            const uint32_t pad = (uint32_t)((-addr) & (align - 1u));
+            if (n > b.bytes || pad > b.bytes - n) continue;
+            const unsigned extra = (pad ? 1u : 0u) + (b.bytes > pad + n ? 1u : 0u);
+            if (gWifi.blockCount + extra > kArenaBlocks) continue;
+            memmove(gWifi.blocks + i + extra, gWifi.blocks + i, (gWifi.blockCount - i) * sizeof(DmaBlock));
+            gWifi.blockCount += extra;
+            unsigned at = i;
+            if (pad) gWifi.blocks[at++] = {b.at, pad, false};
+            gWifi.blocks[at] = {b.at + pad, (uint32_t)n, true};
+            if (b.bytes > pad + n) gWifi.blocks[at + 1] = {b.at + pad + (uint32_t)n, b.bytes - pad - (uint32_t)n, false};
+            *bus = kIova + 4096u + b.at + pad;
+            result = gWifi.arenaVa + b.at + pad;
+            break;
+        }
+        if (!result && gWifi.dmaCacheCount > 0u) dmaFlushCacheLocked();
+        else break;
     }
     if (!result) {
         const unsigned failN = ++gWifi.dmaFailures;
@@ -786,17 +845,10 @@ void dmaFree(size_t, void *p, uint64_t) {
         else hi = mid;
     }
     if (lo < gWifi.blockCount && gWifi.blocks[lo].at == off && gWifi.blocks[lo].used) {
-        unsigned i = lo;
-        gWifi.blocks[i].used = false;
-        if (i + 1u < gWifi.blockCount && !gWifi.blocks[i + 1u].used) {
-            gWifi.blocks[i].bytes += gWifi.blocks[i + 1u].bytes;
-            memmove(gWifi.blocks + i + 1u, gWifi.blocks + i + 2u, (gWifi.blockCount - i - 2u) * sizeof(DmaBlock));
-            --gWifi.blockCount;
-        }
-        if (i && !gWifi.blocks[i - 1u].used) {
-            gWifi.blocks[i - 1u].bytes += gWifi.blocks[i].bytes;
-            memmove(gWifi.blocks + i, gWifi.blocks + i + 1u, (gWifi.blockCount - i - 1u) * sizeof(DmaBlock));
-            --gWifi.blockCount;
+        if (gWifi.blocks[lo].bytes <= 8192u && gWifi.dmaCacheCount < kDmaCacheMax) {
+            gWifi.dmaCache[gWifi.dmaCacheCount++] = {gWifi.blocks[lo].at, gWifi.blocks[lo].bytes};
+        } else {
+            dmaReleaseIndexLocked(lo);
         }
     }
     if (gWifi.dmaLock) IOLockUnlock(gWifi.dmaLock);
@@ -832,6 +884,7 @@ void heapFree(void *p) {
 
 void haltWorker() {
     gWifi.stopped = 1;
+    gWifi.msiAttached = false;
     if (gWifi.hostMmioReady) {
         if (gWifi.dbi.v) w32(gWifi.dbi, kMsiEnable, 0u);
         if (gWifi.parf.v) w32(gWifi.parf, 0x22c, 0u);
@@ -843,6 +896,37 @@ void haltWorker() {
 }
 
 extern "C" void nw_wifi_rx_flush(void);
+
+void signalWorker();
+
+void msiIrq(void *) {
+    if (!gWifi.dbi.v) return;
+    const uint32_t status = r32(gWifi.dbi, kMsiStatus);
+    if (status) {
+        w32(gWifi.dbi, kMsiStatus, status);
+        const uint32_t c = __atomic_fetch_add(&gWifi.msiArrivals, 1u, __ATOMIC_RELAXED) + 1u;
+        native_yudi_wifi_stats[4] = (int32_t)c;
+        __atomic_fetch_add(&gWifi.msiIrqHits, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&gWifi.msiPending, status, __ATOMIC_RELEASE);
+        gWifi.msiEmpty = 0u;
+    } else if (++gWifi.msiEmpty > 100000u) {
+        // Storm guard: fall back cleanly to polled MSI if line stays stuck high.
+        w32(gWifi.dbi, kMsiEnable, 0u);
+        gWifi.msiAttached = false;
+        return;
+    }
+    signalWorker();
+}
+
+void attachMsiIrq() {
+    unsigned wantIrq = 1u;
+    (void)PE_parse_boot_argn("wifi-msi-irq", &wantIrq, sizeof wantIrq);
+    if (!wantIrq || !armcpu_spi_attach || !gWifi.dbi.v || gWifi.msiAttached) return;
+    gWifi.msiEmpty = 0u;
+    const int rc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+    gWifi.msiAttached = (rc == 0);
+    IOLog("[YUDI-WIFI] PCIe0 MSI0 IRQ SPI %u attach rc=%d\n", kMsiSpi, rc);
+}
 
 void pollWorker() {
     // lx_pump() calls this poll hook. nw_wifi_poll() pumps again, so only the
@@ -857,10 +941,11 @@ void pollWorker() {
             haltWorker();
         }
     }
+    const bool irqLive = gWifi.msiAttached && (__atomic_load_n(&gWifi.msiIrqHits, __ATOMIC_ACQUIRE) > 0u);
     for (unsigned drain = 0; drain < 32u; ++drain) {
         uint32_t pending = __atomic_exchange_n(&gWifi.msiPending, 0u, __ATOMIC_ACQ_REL);
         uint32_t status = 0;
-        if (gWifi.dbi.v) {
+        if (!irqLive && gWifi.dbi.v) {
             status = r32(gWifi.dbi, kMsiStatus);
             if (status) {
                 w32(gWifi.dbi, kMsiStatus, status);
@@ -869,15 +954,17 @@ void pollWorker() {
                 pending |= status;
             }
         }
-        nw_wifi_irq_mode(0);
+        nw_wifi_irq_mode(irqLive ? 1 : 0);
         if (pending) nw_wifi_irq_pending(pending);
         if (pollDepth) return;
         const unsigned before = nw_wifi_stats.frames;
         pollDepth = 1u;
         nw_wifi_poll();
         pollDepth = 0u;
-        const uint32_t again = gWifi.dbi.v ? r32(gWifi.dbi, kMsiStatus) : 0u;
-        if (!status && !again && nw_wifi_stats.frames == before) break;
+        const uint32_t again = irqLive
+            ? __atomic_load_n(&gWifi.msiPending, __ATOMIC_ACQUIRE)
+            : (gWifi.dbi.v ? r32(gWifi.dbi, kMsiStatus) : 0u);
+        if (!pending && !status && !again && nw_wifi_stats.frames == before) break;
     }
     nw_wifi_rx_flush();
 }
@@ -972,6 +1059,9 @@ void wifiWorker(void *arg, wait_result_t) {
     gWifi.blocks[0] = {0u, (uint32_t)kArenaBytes, false};
     gWifi.blockCount = 1u;
     gWifi.dmaFailures = 0u;
+    gWifi.dmaCacheCount = 0u;
+    gWifi.msiAttached = false;
+    gWifi.msiEmpty = 0u;
 
     static const lx_platform platform = {
         nowMs, sleepWorker, pollWorker, logMsg, haltWorker,
@@ -1009,7 +1099,10 @@ void wifiWorker(void *arg, wait_result_t) {
         const unsigned framesBefore = nw_wifi_stats.frames;
         pollWorker();
         const int polled = nw_wifi_stats.frames != framesBefore;
-        const uint32_t msiNow = gWifi.dbi.v ? r32(gWifi.dbi, kMsiStatus) : 0u;
+        const bool irqLive = gWifi.msiAttached && (__atomic_load_n(&gWifi.msiIrqHits, __ATOMIC_ACQUIRE) > 0u);
+        const uint32_t msiNow = irqLive
+            ? __atomic_load_n(&gWifi.msiPending, __ATOMIC_ACQUIRE)
+            : (gWifi.dbi.v ? r32(gWifi.dbi, kMsiStatus) : 0u);
         const int busy = nw_wifi_step();
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
@@ -1021,6 +1114,7 @@ void wifiWorker(void *arg, wait_result_t) {
             if (valid && !(st.mac[0] & 1u)) {
                 gWifi.initDeadline = 0;
                 netUp = true;
+                attachMsiIrq();
                 if (!gWifi.classesLoaded) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                     // macOS: WifiNet.cpp defines no IOKit classes (en0 is ShengEthernet).
@@ -1054,7 +1148,7 @@ void wifiWorker(void *arg, wait_result_t) {
             continue;
         }
         burst = 0;
-        if (!msiNow) waitWorker(active ? 500u : 1000u);
+        if (!msiNow) waitWorker(irqLive ? (active ? 100u : 25000u) : (active ? 500u : 1000u));
     }
 #else
     native_yudi_wifi_stats[0] = 41; // coldLink verified; ath11k archive not linked in this build

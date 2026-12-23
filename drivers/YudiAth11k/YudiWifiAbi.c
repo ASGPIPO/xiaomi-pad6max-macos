@@ -74,8 +74,6 @@ void nw_wifi_irq_pending(uint32_t vectors)
 void nw_wifi_poll(void)
 {
     lx_pump();
-    /* Flush queued Ethernet frames per poll so TCP ACKs are never delayed across 64-step drains. */
-    if (nw_events.rx_flush) nw_events.rx_flush();
 }
 
 void nw_wifi_rx_flush(void)
