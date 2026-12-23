@@ -459,13 +459,13 @@ jobs:
           for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth; do
             git_retry git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
           done
-          # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via curl+proxy so prepare-linux.py hits SHA256 cache offline
+          # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via gh api (api.github.com always works via runner proxy)
           mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
           for f in btqca.c btqca.h; do
             if [ ! -s "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" ]; then
-              curl -fsSL --retry 4 --retry-delay 2 \
-                -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" \
-                "https://raw.githubusercontent.com/ianchb/sm8550-mainline/1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c/drivers/bluetooth/$f"
+              gh api "repos/ianchb/sm8550-mainline/contents/drivers/bluetooth/$f?ref=1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c" \
+                -H "Accept: application/vnd.github.raw" \
+                > "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f"
             fi
           done
 
