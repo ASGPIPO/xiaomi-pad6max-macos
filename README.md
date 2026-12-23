@@ -6,7 +6,7 @@
   <a href="#赞赏支持"><img alt="Sponsor" src="https://img.shields.io/badge/sponsor-WeChat-07C160?logo=wechat&logoColor=white"></a>
 </p>
 
-# xiaomi-pad6max-macos (`v0.0.5`)
+# xiaomi-pad6max-macos (`v0.0.6`)
 
 **Xiaomi Pad 6 Max 14（`yudi` / Qualcomm SM8475 / Snapdragon 8+ Gen 1 / 12 GiB LPDDR5）裸机运行 macOS 27.3（`26C5035r`，XNU `12377.121.6`）的开源硬件移植工程。**
 
@@ -16,15 +16,13 @@
   <img src="docs/assets/yudi_stage450_desktop.jpg" alt="Xiaomi Pad 6 Max 14 running bare-metal macOS 27.3 (Stage-4.50)" width="780">
 </p>
 
-**最新实机里程碑（`v0.0.5` / `Stage-4.50`）：**
-- **8 扬声器（8× `CS35L43`）+ 4 麦克风（`VA_MACRO` DMIC）+ CoreAudio 菜单栏音量滑块（`ShengAudio.driver`）**：直接从 UFS `modem:` 分区加载原厂 Hexagon ADSP（**`143 ms` `StReady`**），实测连续 **191,000+ 帧** 0 断音，Safari / B站 / 抖音网页视频流畅播放有声。
-- **PMIC GLINK 真实电池电量 & USB-C 充电状态**：实测准确读取百分比、电压、电流、温度、循环次数（`100% / 4444 mV / 22.5 °C / 9221/10000 mAh`），支持原生充电图标与提示。
-- **P0 黑屏 ESD 治本修复（`Stage-4.41` `MM0` / `MNOC_HF` Display BCM 投票）**：补齐 `CpuFreqProbe` 遗漏的高频显示总线投票（`mm0_vote=16383 @ 0x50030`），34+ 分钟重度视频+音频+Wi-Fi 拷机 **`esd=(0,0)` 零黑屏**。
-- **P0 `panel recover` 紫条纹彻底根治（`Stage-4.44` `DSC_ENC_0` 硬件校准）**：直读高通 ABL 硬件 `DSC_ENC_0`（`0x0ae81100`）校准 `first_line_bpg_offset=13`、`initial_dec_delay=646`、`scale_increment_interval=533`、`nfl_bpg_offset=1402`、`slice_bpg_offset=977`、`final_offset=4336`，恢复后 **零紫条纹**。
-- **120 Hz 零拷贝 GPU-Composited 缩放 & 切分辨率防黑屏（`Stage-4.48` / `Stage-4.50`）**：`IOMFBScalingLimits` 设为 `1:1` 配合 `2880×1800` 原生零拷贝 `direct fl`（`cp=0`），系统设置切换分辨率不再黑屏；内置 `fixdisp`（`vnode_setsize` + `VNOP_FSYNC`）一键复位显示配置。
-- **实体音量键 / 电源键防卡死修复（`Stage-4.49` / `Stage-4.50` `buttons=1`）**：修复 `SPI 481` 电平触发中断风暴与电源键误触发睡眠，实体音量+/音量- 实测正常调节不卡死。
-- **4K VideoToolbox 硬解（SM8475 `Iris2` / `vpu20_4v`，Pixel SMMU SID `0x2187`）**：修正 SMMU SID 从 `0x2580` → **`0x2187`**，实测 `stats0=6 (StReady) err=0 bad=0 ready=1`。
-- **原生轻量菜单栏系统监控源码（`tools/YudiStats.m`）**：纯 Objective-C / Cocoa，实时显示 CPU%、RAM、UFS SSD 读写速率与 Wi-Fi 上下行速率。
+**最新实机里程碑（`v0.0.6` / `Stage-5.3`）：**
+- **46 秒极速进桌面 + `NativeMetal V3`（`7b8620c`）+ `Snapdragon 8+ Gen 1` / `Adreno 730` 原生识别**：追平上游 `UniXNU` 最新主线，实机稳定运行 `H226 R1 I0 F0` 零 GPU 故障，`system_profiler` 原生展示 `Snapdragon 8+ Gen 1`、`Adreno 730 (4 Cores, Metal: Supported)` 与 `WCN6855`；空闲系统负载回落至 **`1.27–1.67`**，`PerfPowerServices` 后台 CPU 占用从 `97.2%` 降至 **`0.1%`**。
+- **Wi-Fi 吞吐暴涨 64×（`127.8 Mbps` RX / `104.0 Mbps` TX，0 DMA 失败）**：彻底根治 QCA6490 占位 MAC 错配导致 DHCP 失败的根因（对齐 `wlan_mac.bin` 与 `en0`）、新增 **802.11n/ac 64-MPDU `ADDBA`/`DELBA` 聚合**、**256 槽 O(1) DMA 热缓冲池**、移除逐帧 `rx_flush()` 实现 46 帧合批，32K 锁定 DMA 池实测 `dma-alloc 50,485 failed 0`。
+- **全子系统开机自动就绪（零手动命令）**：内置 `gop-timed-present=1 adsp=2 battery=1 audio=5 audio-smmu=1`——开机自动拉起 Hexagon ADSP（**`139–140 ms` `StReady`**）、PMIC GLINK 电池（`pmset -g batt` `100% / 4425 mV / cyc=129`）、**8× `CS35L43` 扬声器 + 4× DMIC + CoreAudio `ShengAudioService`**（`afplay` 实测 `wr=657/657 amps=0xff pll=0xff err=0x00 svc=1`）。
+- **SM8475 平台深度休眠（`ShengSleep`）实机注册**：适配 SM8475 霍尔合盖 `GPIO 10`（`INTID 240`）+ 电源键 SPMI（`INTID 513`），严格跳过 SM8475 两组安全保留引脚（`28..31` & `36..39`），实机验证 `sleep st=2 rc=0`；`pmset displaysleepnow` 息屏唤醒后触控（`st=4/4 err=0`）与 120 Hz 零拷贝（`cp=0 fb=0 slow=0`）100% 恢复。
+- **自托管 M1 Pro 增量 CI（`1 分 41 秒` 编完 XNU）+ 自动化安全发布流水线**：新增 `build-yudi-selfhosted.yml` 与 `deploy_yudi_kernel.py`（含 `LC_ALL=C` 时间戳修复、三道防变砖门禁与失败自动回滚）、**37 项** 主机 C+Python 自动化测试。
+- **WCN6855 蓝牙（`QcaBluetooth`，opt-in）& SLPI 传感器探测**：已完成 SM8475 `hsuart0@0x894000`（QUP2 SE5, `INTID 619`, `SID 0x483`, 动态 EL1 SMMU `< 28` bank）编译打包与 Port 0 `bt start` 安全入口；实机 `slpi check` 确认 `modem_a` 存在 `image/slpi.mdt`（5,244 B）与 `image/slpi.b00`（820 B），为光感/重力传感器奠定基础。
 
 ---
 
@@ -41,13 +39,14 @@
 | **电池与充电（PMIC GLINK）** | 实机验证 | 真实百分比、电压、电流、温度、循环次数与 USB-C 充电状态上报，系统菜单栏原生电量/充电图标正常 |
 | **实体按键（电源锁屏 / 音量键）** | 实机验证 | `Stage-4.53` `ButtonProbe`（`buttons=1`）严格校验 `KPDPWR` 状态位彻底消除误触发，实机验证**短按电源键一键锁屏（含动态锁屏壁纸）+ 双 KTZ8866 安全关背光、再按秒亮唤醒**，音量+/音量- 正常零卡死 |
 | **硬件背光（双 KTZ8866）** | 实机验证 | 原生 `AppleARMBacklight` / `corebrightnessd` / 系统亮度滑块；最低亮度防熄灭保护（`24/2047`）与合盖熄屏，双芯片 I2C 0 错误 |
-| **Wi-Fi（QCA6490 / WCN6855）** | 实机验证 | `ath11k` 5 GHz 开机自动连接，实机 `ttfb=0.17s`、局域网加密流 `80.4 Mbps`（`10.1 MB/s`），`stalls=0` |
+| **Wi-Fi（QCA6490 / WCN6855）** | 实机验证 | `ath11k` 5 GHz 开机自动连接 + 64-MPDU `ADDBA` + 256 槽 O(1) DMA 池；实测 HTTP RX **`127.8 Mbps`（`15.24 MiB/s`）**、SSH TX **`104.0 Mbps`（`12.40 MiB/s`）**、`dma-alloc failed 0`、`stalls=0` |
+| **平台休眠（`ShengSleep`）** | 实机验证 | SM8475 霍尔合盖 `GPIO 10`（`INTID 240`）+ 电源键 SPMI（`INTID 513`），安全跳过 `28..31` & `36..39` 保留引脚；实机 `sleep st=2 rc=0`，息屏唤醒后触控与 120 Hz 零拷贝 100% 正常 |
 | **存储（UFS 3.1 + APFS）** | 实机验证 | Native UFS APFS 持久化；绕过缓存（`F_NOCACHE`）实测顺序读 **`615.7 MB/s`**、顺序写 **`471.8 MB/s`**、4K 随机读 **`10,965 IOPS`（`0.09 ms/IO`）** |
 | **CPU / 内存（SM8475 + LPDDR5）** | 实机验证 | 8 核全在线（1×X2 + 3×A710 + 4×A510），多核加速比 `3.44×`；LPDDR5 实测读取 **`17.17 GB/s`**、写入 **`9.89 GB/s`**、拷贝 **`11.35 GB/s`（R+W `22.70 GB/s`）**；3 簇 EPSS 调频 + L3 + DDR Tier-2 + `MM0` Display BCM |
 | **触摸屏（Novatek NT36532）** | 实机验证 | QUP0 SE4 SPI4 `28800×18000` 1:1 精准映射；`Stage-4.51` 已实现 **`panel recover` 后自动重下 TDDI 触控固件**（实机 `[YUDI-TOUCH] recover rc=0`, `st=4/4`） |
 | **磁吸键盘 & 触控板（Nanosic 803）** | 实机验证 / 优化中 | 键盘 0 丢键、30 s 背光休眠、磁吸合盖休眠已实测；Apple 原生 `Magic Trackpad 2` 多指握手已过（`mt start` 交互调优中） |
 | **视频硬解（VideoToolbox / Iris2）** | 实机验证 / 优化中 | SM8475 `vpu20_4v` + Pixel SMMU SID **`0x2187`** 实机 `StReady (ready=1)`；纯软解 4K H.264 实测 `26.7 FPS`，硬解管线全自动拉起与 4K 压测对比优化中 |
-| **Apple ID / 固定三码 & 蓝牙 / ALS** | 开发中 | 固定 `en0` MAC + `SerialNumber`/`MLB`/`ROM` 适配中；WCN6855 蓝牙与 `TCS3701` 环境光传感器规划中 |
+| **蓝牙（WCN6855）& SLPI 传感器** | 适配中（opt-in） | SM8475 `QcaBluetooth`（`hsuart0@0x894000`, `INTID 619`, `SID 0x483`, Port 0 `bt start`）已编译过检；实机 `slpi check` 确认 `modem_a` 存在 `image/slpi.mdt`（5,244 B），待实机联调 |
 
 ---
 
