@@ -145,14 +145,30 @@ class TestYudiPatchModules(unittest.TestCase):
         self.assertEqual(apply_replacements("abc", [("b", "B")], "smoke"), "aBc")
 
     def test_stage5_kernel_safety_regressions(self) -> None:
+        import re
         # 1. 4K yudi must never set kernel_stack_pages=2 (8 KiB stack overflow -> early boot hang)
         bwp = (ROOT / "package/BootWatchdogPolicy.c").read_text()
         self.assertNotIn("kernel_stack_pages=2", bwp)
+        # 1b. disable-jobs and vmm-hide must fit inside BootWatchdogPolicy / hvg_sysctl fixed buffers
+        m_dj = re.search(r"disable-jobs=([^\s\"]+)", bwp)
+        m_vh = re.search(r"vmm-hide=([^\s\"]+)", bwp)
+        self.assertIsNotNone(m_dj)
+        self.assertIsNotNone(m_vh)
+        self.assertLess(len(m_dj.group(1)), 500)
+        self.assertLess(len(m_vh.group(1)), 250)
         # 2. ath11k nw_sta.c must guard NULL link_info_changed/vif_cfg_changed AND clamp nw_wifi_bss_get IE copy
         ath = (ROOT / "scripts/build-yudi-ath11k.py").read_text()
         self.assertIn("yudi_link_info_changed", ath)
         self.assertIn("yudi_vif_cfg_changed", ath)
         self.assertIn("sizeof(o->ie)", ath)
+        # 3. Panel ESD recovery must trigger touch FW reload and skip ESD while display is asleep
+        esd = (ROOT / "package/YudiPanelEsd.cpp").read_text()
+        touch = (ROOT / "package/YudiTouchProbe.cpp").read_text()
+        self.assertIn("yudi_touch_request_reload", esd)
+        self.assertIn("yudi_touch_check_alive", esd)
+        self.assertIn("curBl == 0", esd)
+        self.assertIn("yudi_touch_request_reload", touch)
+        self.assertIn("yudi_touch_check_alive", touch)
 
 
 if __name__ == "__main__":

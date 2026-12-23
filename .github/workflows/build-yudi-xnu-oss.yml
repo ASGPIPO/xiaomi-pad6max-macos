@@ -148,9 +148,11 @@ jobs:
         run: |
           set -euo pipefail
           git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi
-          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ]; then
+          if [ ! -d linux-ath11k/.git ]; then
             git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
-            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k
+          fi
+          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ]; then
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi include
           fi
           python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD"
 

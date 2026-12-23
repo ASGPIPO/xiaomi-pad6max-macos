@@ -18,6 +18,8 @@
 #include "YudiPanelM80Pps.h"
 
 extern "C" int yudi_backlight_set(uint32_t level, int kick_en) __attribute__((weak_import));
+extern "C" void yudi_touch_request_reload(void) __attribute__((weak_import));
+extern "C" void yudi_touch_check_alive(void) __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 
 namespace {
@@ -281,6 +283,11 @@ int doRecover() {
         (void)yudi_backlight_set(lvl, 1);
     }
 
+    // 6. GPIO 0 hardware reset wipes flashless NT36532 TDDI SRAM — trigger immediate touch FW reload
+    if (yudi_touch_request_reload) {
+        yudi_touch_request_reload();
+    }
+
     gPanel.recoveries++;
     gPanel.lastRc = rc;
     __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
@@ -290,9 +297,21 @@ int doRecover() {
 void panelEsdWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "yudi-panel-esd");
     unsigned highStreak = 0;
+    int32_t prevBl = -1;
     for (;;) {
         IOSleep(500);
+        const int32_t curBl = (&native_backlight_stats) ? native_backlight_stats[2] : -1;
+        // Detect display wake (backlight 0 -> >0) and verify NT36532 touch firmware survived sleep
+        if (prevBl == 0 && curBl > 0 && yudi_touch_check_alive) {
+            yudi_touch_check_alive();
+        }
+        prevBl = curBl;
         if (!gPanel.enabled) continue;
+        // Never trigger ESD panel reset while the display is intentionally asleep (backlight == 0)
+        if (curBl == 0) {
+            highStreak = 0;
+            continue;
+        }
         const uint32_t e0 = gpioIn(kPinEsd0);
         const uint32_t e1 = gpioIn(kPinEsd1);
         if (e0 || e1) {

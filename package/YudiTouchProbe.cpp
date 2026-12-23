@@ -199,6 +199,8 @@ uint8_t *gTxBuf, *gRxBuf;
 void (*volatile gTouchSink)(void *);
 void *volatile gTouchSinkContext;
 volatile uint32_t gTouchIrqEvents;
+volatile uint32_t gTouchReloadReq;
+volatile uint32_t gTouchAliveCheckReq;
 volatile uint32_t *gTouchPinVa;
 
 inline uint32_t le32(const uint8_t *p) {
@@ -801,9 +803,21 @@ void touchThread(void *, wait_result_t) {
     uint32_t seenIrq = gTouchIrqEvents;
     bool prevDown = false;
     unsigned idleLoops = 0;
+    unsigned healthTicks = 0;
+    unsigned deadStreak = 0;
     unsigned lastPubCount = 0;
     int lastPubIds[kNvtFingers] = {}, lastPubXs[kNvtFingers] = {}, lastPubYs[kNvtFingers] = {};
     for (;;) {
+        if (__atomic_exchange_n(&gTouchReloadReq, 0u, __ATOMIC_ACQ_REL)) {
+            if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+            IOSleep(60);
+            IOLog("[YUDI-TOUCH] panel-reset reload requested -> redownloading fw\n");
+            if (imageDownload(native_touch_firmware, native_touch_firmware_size)) afterBoot();
+            deadStreak = 0;
+            healthTicks = 0;
+            idleLoops = 0;
+            continue;
+        }
         if (irqArmed) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
@@ -812,8 +826,25 @@ void touchThread(void *, wait_result_t) {
             else thread_block(THREAD_CONTINUE_NULL);
             seenIrq = gTouchIrqEvents;
         } else {
-            // Adaptive polling: default 4 ms (~250 Hz) while active or within ~1.2 s of last touch, 12 ms when idle.
+            // Adaptive polling: default 8 ms (~125 Hz) while active or within ~2.4 s of last touch, 14 ms when idle.
             IOSleep((prevDown || idleLoops < 300u) ? gPollMs : gIdleMs);
+        }
+        if (__atomic_exchange_n(&gTouchAliveCheckReq, 0u, __ATOMIC_ACQ_REL) || (!prevDown && ++healthTicks >= 250u)) {
+            healthTicks = 0;
+            uint8_t fi[2] = {0, 0};
+            const bool alive = nvtRead(kNvtEventBuf + kEventFwInfo, fi, sizeof(fi)) &&
+                               fi[0] != 0 && (uint8_t)(fi[0] + fi[1]) == 0xff;
+            if (!alive) {
+                if (++deadStreak >= 2u) {
+                    if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+                    IOLog("[YUDI-TOUCH] fw health lost (%02x,%02x) -> redownloading fw\n", fi[0], fi[1]);
+                    if (imageDownload(native_touch_firmware, native_touch_firmware_size)) afterBoot();
+                    deadStreak = 0;
+                    continue;
+                }
+            } else {
+                deadStreak = 0;
+            }
         }
         if (!nvtRead(kNvtEventBuf, pt, sizeof(pt))) continue;
         native_touch_frames = native_touch_frames + 1;
@@ -915,6 +946,18 @@ extern "C" void yudi_touch_set_cal(uint32_t rot, uint32_t sx, uint32_t sy, int32
 extern "C" void yudi_touch_set_span(uint32_t spanX, uint32_t spanY) {
     if (spanX >= 1000u && spanX <= 65535u) gSpanX = spanX;
     if (spanY >= 1000u && spanY <= 65535u) gSpanY = spanY;
+}
+
+extern "C" void yudi_touch_request_reload(void) {
+    __atomic_store_n(&gTouchReloadReq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gTouchIrqEvents, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
+
+extern "C" void yudi_touch_check_alive(void) {
+    __atomic_store_n(&gTouchAliveCheckReq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gTouchIrqEvents, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
 }
 
 extern "C" void yudi_touch_reset_extent(void) {

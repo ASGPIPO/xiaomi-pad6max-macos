@@ -428,12 +428,14 @@ jobs:
             git_retry git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
           done
 
-          # 4. Linux v7.0 ath11k sources (sparse checkout — only drivers/net/wireless/ath/ath11k, ~3s via TUNA mirror)
-          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ]; then
+          # 4. Linux v7.0 ath11k + mhi + include sparse checkout (~5s via TUNA mirror)
+          if [ ! -d linux-ath11k/.git ]; then
             rm -rf linux-ath11k
             (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k \
               || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k)
-            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k
+          fi
+          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ]; then
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi include
           fi
 
           if [ "${{ inputs.clean_build }}" = "true" ]; then
