@@ -98,7 +98,11 @@ jobs:
           fi
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           export DEVELOPER_DIR="$XCODE_DEV"
-          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          # Bootstrap build tools: use /opt/homebrew if present, otherwise install zero-sudo prebuilt ARM64 tools in ~/yudi-tools
+          TOOLS="$HOME/yudi-tools"
+          mkdir -p "$TOOLS/bin"
+          export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           echo "/usr/local/bin" >> "$GITHUB_PATH"
@@ -108,21 +112,138 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun clang --version | head -n 2
 
-          # Ensure Homebrew packages exist
-          if ! command -v brew >/dev/null 2>&1; then
-            echo "ERROR: Homebrew not found on self-hosted runner"
-            exit 1
-          fi
-          NEED_BREW=""
-          for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd; do
-            brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
-          done
-          if [ -n "$NEED_BREW" ]; then
-            echo "Installing missing brew packages:$NEED_BREW"
-            brew install $NEED_BREW
+          if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+            echo "Using system Homebrew: $(command -v brew)"
+            NEED_BREW=""
+            for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd python@3.12; do
+              brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+            done
+            if [ -n "$NEED_BREW" ]; then
+              brew install $NEED_BREW
+            fi
           else
-            echo "All brew dependencies already installed!"
+            echo "Homebrew not installed; bootstrapping zero-sudo prebuilt ARM64 toolchain into $TOOLS ..."
+            # 1. Python >= 3.11 (for tomllib in ./unixnu)
+            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+              if [ ! -x "$TOOLS/python/bin/python3" ]; then
+                echo "Installing standalone Python 3.12 ARM64..."
+                PY_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+              headers={"User-Agent": "yudi-ci"}
+          )
+          rel = json.loads(urllib.request.urlopen(req, timeout=30).read())
+          for a in rel["assets"]:
+              n = a["name"]
+              if n.startswith("cpython-3.12.") and "aarch64-apple-darwin-install_only.tar.gz" in n:
+                  print(a["browser_download_url"])
+                  break
+          PY
+          )
+                curl -fsSL "$PY_URL" -o /tmp/py312.tar.gz
+                rm -rf "$TOOLS/python"
+                tar -xzf /tmp/py312.tar.gz -C "$TOOLS"
+                rm -f /tmp/py312.tar.gz
+              fi
+              ln -sf "$TOOLS/python/bin/python3" "$TOOLS/bin/python3"
+              ln -sf "$TOOLS/python/bin/python3" "$TOOLS/bin/python"
+            fi
+
+            # 2. CMake (official macOS universal tarball)
+            if ! command -v cmake >/dev/null 2>&1; then
+              if [ ! -x "$TOOLS/cmake/CMake.app/Contents/bin/cmake" ]; then
+                echo "Installing CMake 3.31.6..."
+                curl -fsSL "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" -o /tmp/cmake.tar.gz
+                rm -rf "$TOOLS/cmake" && mkdir -p "$TOOLS/cmake"
+                tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C "$TOOLS/cmake"
+                rm -f /tmp/cmake.tar.gz
+              fi
+              ln -sf "$TOOLS/cmake/CMake.app/Contents/bin/cmake" "$TOOLS/bin/cmake"
+            fi
+
+            # 3. Ninja (official macOS binary)
+            if ! command -v ninja >/dev/null 2>&1; then
+              echo "Installing Ninja 1.12.1..."
+              curl -fsSL "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" -o /tmp/ninja.zip
+              unzip -qo /tmp/ninja.zip -d "$TOOLS/bin"
+              chmod +x "$TOOLS/bin/ninja"
+              rm -f /tmp/ninja.zip
+            fi
+
+            # 4. Prebuilt LLVM ARM64 (for llvm-objcopy, llvm-objdump, llvm-nm, ld.lld — do NOT shadow Apple clang!)
+            if [ ! -x "$TOOLS/llvm/bin/llvm-objcopy" ]; then
+              echo "Installing official LLVM macOS ARM64..."
+              LLVM_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/llvm/llvm-project/releases?per_page=10",
+              headers={"User-Agent": "yudi-ci"}
+          )
+          rels = json.loads(urllib.request.urlopen(req, timeout=30).read())
+          for rel in rels:
+              for a in rel.get("assets", []):
+                  n = a["name"]
+                  if n.startswith("LLVM-") and n.endswith("-macOS-ARM64.tar.xz"):
+                      print(a["browser_download_url"])
+                      raise SystemExit(0)
+          raise SystemExit("No LLVM macOS-ARM64 release asset found")
+          PY
+          )
+              echo "Downloading $LLVM_URL"
+              curl -fsSL "$LLVM_URL" -o /tmp/llvm.tar.xz
+              rm -rf "$TOOLS/llvm" && mkdir -p "$TOOLS/llvm"
+              tar -xJf /tmp/llvm.tar.xz --strip-components=1 -C "$TOOLS/llvm"
+              rm -f /tmp/llvm.tar.xz
+            fi
+            for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as ld.lld lld-link; do
+              [ -x "$TOOLS/llvm/bin/$t" ] && ln -sf "$TOOLS/llvm/bin/$t" "$TOOLS/bin/$t"
+            done
+
+            # 5. unifdef (check Xcode first, else compile tiny C file from dotat/unifdef)
+            if ! command -v unifdef >/dev/null 2>&1; then
+              XCODE_UNIFDEF=$(xcrun --find unifdef 2>/dev/null || true)
+              if [ -n "$XCODE_UNIFDEF" ] && [ -x "$XCODE_UNIFDEF" ]; then
+                ln -sf "$XCODE_UNIFDEF" "$TOOLS/bin/unifdef"
+              else
+                echo "Building unifdef from source (takes 2s)..."
+                rm -rf /tmp/unifdef-src && git clone --depth 1 https://github.com/fanf2/unifdef.git /tmp/unifdef-src
+                make -C /tmp/unifdef-src unifdef
+                cp /tmp/unifdef-src/unifdef "$TOOLS/bin/unifdef"
+                rm -rf /tmp/unifdef-src
+              fi
+            fi
+
+            # 6. zstd (optional, tiny 4s compile for fast artifact compression)
+            if ! command -v zstd >/dev/null 2>&1; then
+              echo "Building zstd from source..."
+              rm -rf /tmp/zstd-src && git clone --depth 1 --branch v1.5.7 https://github.com/facebook/zstd.git /tmp/zstd-src
+              make -C /tmp/zstd-src/programs -j"$(sysctl -n hw.ncpu)" zstd
+              cp /tmp/zstd-src/programs/zstd "$TOOLS/bin/zstd"
+              rm -rf /tmp/zstd-src
+            fi
+
+            # 7. Minimal brew shim ONLY for `brew --prefix llvm` called by UniXNU scripts
+            cat > "$TOOLS/bin/brew" <<SHIM
+          #!/bin/bash
+          if [ "\$1" = "--prefix" ] && [ "\$2" = "llvm" ]; then
+            echo "$TOOLS/llvm"
+            exit 0
           fi
+          echo "brew-shim: unsupported args: \$*" >&2
+          exit 1
+          SHIM
+            chmod +x "$TOOLS/bin/brew"
+          fi
+
+          echo "=== VERIFIED TOOLCHAIN ==="
+          python3 --version
+          cmake --version | head -n 1
+          ninja --version
+          unifdef -V 2>&1 | head -n 1 || true
+          llvm-objcopy --version | head -n 1
+          zstd --version | head -n 1
+          which clang && clang --version | head -n 1
 
       - name: Sync repositories into persistent NVMe workspace
         run: |
@@ -793,7 +914,7 @@ jobs:
           SHORT_SHA=$(git -C yudi-port-lab rev-parse --short HEAD)
           TAG_SFX="${{ inputs.extra_tag }}"
           TARBALL="yudi-xnu-${GITHUB_RUN_ID}-${SHORT_SHA}-${TAG_SFX}.tar.zst"
-          tar --zstd -cf "$TARBALL" -C artifacts .
+          tar -cf - -C artifacts . | zstd -T0 -3 -o "$TARBALL"
           ls -lh "$TARBALL" artifacts/
 
           # Ensure rolling release 'ci-artifacts' exists and upload tarball via GitHub API
