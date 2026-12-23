@@ -987,11 +987,16 @@ void wifiWorker(void *, wait_result_t) {
                 gWifi.initDeadline = 0;
                 netUp = true;
                 if (!gWifi.classesLoaded) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    // macOS: WifiNet.cpp defines no IOKit classes (en0 is ShengEthernet).
+                    gWifi.classesLoaded = true;
+#else
                     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
                     if (handle) {
                         native_wifi_net_static_init();
                         if (OSMetaClass::postModLoad(handle) == kIOReturnSuccess) gWifi.classesLoaded = true;
                     }
+#endif
                 }
                 if (gWifi.classesLoaded) {
                     sheng_wifi_net_start(st.mac);

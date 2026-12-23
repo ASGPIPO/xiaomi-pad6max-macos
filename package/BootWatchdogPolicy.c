@@ -142,10 +142,6 @@ static int job_in_list(const char *list,const char *start,size_t len) {
 }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
-#ifdef KERNEL
- extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
- if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
-#endif
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
