@@ -339,7 +339,7 @@ static int slpiTftpReadCb(void *, const char *req_path, uint8_t **out_buf, uint3
     const char *base = p;
     for (const char *q = p; *q; ++q) if (*q == '/' || *q == '\\') base = q + 1;
 
-    /* 1. Virtual SM8475 (yudi) /sys/devices/soc0/* metadata (soc_id=531, hw_platform=MTP). */
+    // 1. Virtual SM8475 (yudi) /sys/devices/soc0 metadata (soc_id=531, hw_platform=MTP).
     static const struct { const char *name; const char *val; } kSoc0[] = {
         {"hw_platform", "MTP\n"},
         {"platform_subtype", "Unknown\n"},
@@ -359,8 +359,11 @@ static int slpiTftpReadCb(void *, const char *req_path, uint8_t **out_buf, uint3
         }
     }
 
-    /* 2. Try staged stock yudi sensor configs on macOS Data volume (/Users/yudi/.yudi-sensors). */
-    if (!base[0] || strstr(req_path, "..")) return -1;
+    // 2. Try staged stock yudi sensor configs on macOS Data volume (/Users/yudi/.yudi-sensors).
+    if (!base[0]) return -1;
+    for (const char *q = req_path; q[0] && q[1]; ++q) {
+        if (q[0] == '.' && q[1] == '.') return -1;
+    }
     char full[256];
     snprintf(full, sizeof(full), "/Users/yudi/.yudi-sensors/%s", base);
     if (slpiTftpReadVfsFile(full, out_buf, out_len) == 0) return 0;
