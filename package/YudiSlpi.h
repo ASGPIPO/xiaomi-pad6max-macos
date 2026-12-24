@@ -241,21 +241,23 @@ static void slpiQrtrServlocRx(void *, QcomQrtr *q, uint32_t port, uint32_t node,
     if (n) (void)qcom_qrtr_send_data(q, port, node, from, out, n);
 }
 
-static void slpiQrtrServiceHook(void *, QcomQrtr *, uint32_t service, uint32_t instance,
-                                uint32_t node, uint32_t port, int added) {
-    (void)instance;
-    if (!added) return;
-    const uint32_t cnt = (uint32_t)native_slpi_stats[12];
-    if (cnt < 16u) native_slpi_svcs[cnt] = service;
-    native_slpi_stats[12] = (int32_t)(cnt + 1u);
-    if (service == QSH_SNS_CLIENT_SVC_ID && !gSlpiSvc400Up) {
-        gSlpiSvc400Node = node;
-        gSlpiSvc400Port = port;
-        gSlpiSvc400Up = true;
-        native_slpi_stats[13] = (int32_t)node;
-        native_slpi_stats[14] = (int32_t)port;
-        if (native_slpi_stats[0] < 10) native_slpi_stats[0] = 10;
-        slpiQuerySensors();
+static void slpiScanQrtrServices() {
+    const uint32_t cnt = gSlpiQrtr.remote_count;
+    native_slpi_stats[12] = (int32_t)cnt;
+    for (uint32_t i = 0; i < cnt && i < 16u; ++i) {
+        native_slpi_svcs[i] = gSlpiQrtr.remote[i].service;
+    }
+    if (!gSlpiSvc400Up) {
+        const int idx = qcom_qrtr_find_remote(&gSlpiQrtr, QSH_SNS_CLIENT_SVC_ID);
+        if (idx >= 0) {
+            gSlpiSvc400Node = gSlpiQrtr.remote[idx].node;
+            gSlpiSvc400Port = gSlpiQrtr.remote[idx].port;
+            gSlpiSvc400Up = true;
+            native_slpi_stats[13] = (int32_t)gSlpiSvc400Node;
+            native_slpi_stats[14] = (int32_t)gSlpiSvc400Port;
+            if (native_slpi_stats[0] < 10) native_slpi_stats[0] = 10;
+            slpiQuerySensors();
+        }
     }
 }
 
@@ -268,6 +270,7 @@ static void slpiIpcrtrState(void *, QcomGlinkChannel *, int up) {
 static void slpiIpcrtrRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     native_slpi_stats[8] = native_slpi_stats[8] + 1;
     (void)qcom_qrtr_receive(&gSlpiQrtr, data, length);
+    slpiScanQrtrServices();
 }
 
 static void slpiServiceGlink() {
@@ -381,7 +384,6 @@ static void slpiBringUp() {
     if (!gSlpiRxBuf) { slpiFail(8, -12); return; }
 
     qcom_qrtr_init(&gSlpiQrtr, 1u, slpiQrtrSendRaw, nullptr);
-    qcom_qrtr_set_service_hook(&gSlpiQrtr, slpiQrtrServiceHook, nullptr);
     (void)qcom_qrtr_add_service(&gSlpiQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, 0x4000u, slpiQrtrServlocRx, nullptr);
     (void)qcom_qrtr_add_service(&gSlpiQrtr, 0u, 0u, kSlpiQrtrPort, slpiQrtrSnsRx, nullptr);
 
