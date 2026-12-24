@@ -269,7 +269,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         )
 
     def test_slpi_f32_milli_and_orientation_c(self) -> None:
-        slpi_h = (REPO_ROOT / "package" / "YudiSlpi.h").read_text(encoding="utf-8")
+        slpi_h = (REPO / "package" / "YudiSlpi.h").read_text(encoding="utf-8")
         self.assertIn("kPasSlpi = 12u", slpi_h)
         self.assertIn("0x88000000ULL", slpi_h)
         self.assertIn("kSlpiItemOut = 481u", slpi_h)
