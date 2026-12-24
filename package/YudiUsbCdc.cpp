@@ -96,6 +96,7 @@ int yudi_bt_launch(unsigned logLevel) __attribute__((weak_import));
 int yudi_slpi_launch(void) __attribute__((weak_import));
 extern volatile int32_t native_slpi_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_slpi_accel[8] __attribute__((weak_import));
+extern volatile int32_t native_slpi_frpc[8] __attribute__((weak_import));
 extern volatile uint32_t native_slpi_svcs[16] __attribute__((weak_import));
 extern char native_slpi_text[128] __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
@@ -1123,6 +1124,14 @@ static void handleConsoleCmd(const char *cmd) {
                      native_slpi_accel[3], native_slpi_accel[4], native_slpi_accel[6],
                      native_slpi_accel[7], (&native_slpi_text ? native_slpi_text : ""));
             conPrint(buf);
+            if (&native_slpi_frpc) {
+                snprintf(buf, sizeof(buf),
+                         "slpi_frpc st=%d rv=0x%x bank=%d calls=%d hits=%d misses=%d wr=%d tx=%d\r\n",
+                         native_slpi_frpc[0], native_slpi_frpc[1], native_slpi_frpc[2],
+                         native_slpi_frpc[3], native_slpi_frpc[4], native_slpi_frpc[5],
+                         native_slpi_frpc[6], native_slpi_frpc[7]);
+                conPrint(buf);
+            }
             if (&native_slpi_svcs && native_slpi_stats[12] > 0) {
                 const int cnt = native_slpi_stats[12] < 16 ? native_slpi_stats[12] : 16;
                 int pos = snprintf(buf, sizeof(buf), "slpi_svcs:");

@@ -377,6 +377,10 @@ static void slpiTftpRx(void *, QcomQrtr *, uint32_t port, uint32_t node, uint32_
     qcom_tftp_on_packet(&gSlpiTftp, port, node, from_port, data, length);
 }
 
+}  // namespace
+#include "YudiSlpiFastrpc.h"
+namespace {
+
 static void slpiIpcrtrState(void *, QcomGlinkChannel *, int up) {
     if (!up) return;
     if (native_slpi_stats[0] < 9) native_slpi_stats[0] = 9;
@@ -630,6 +634,7 @@ static void slpiBringUp() {
 
     static const QcomGlinkClient kGlue = {slpiIpcrtrState, slpiIpcrtrRx};
     gSlpiIpcrtr = qcom_glink_channel(&gSlpiGlink, "IPCRTR", 0x4400u, 4u, gSlpiRxBuf, &kGlue, nullptr, 1);
+    slpiFrpcInitAndAttach();
     gSlpiGlinkStarted = true;
     slpiServiceGlink();
     IOLog("[YUDI-SLPI] READY in %d ms! slave=0x%x glink_ver=%d\n",
@@ -644,6 +649,7 @@ static void yudi_slpi_tick() {
     if (gSlpiBooted && native_slpi_stats[0] >= 7) {
         slpiServiceSmp2p();
         slpiServiceGlink();
+        slpiFrpcPumpTx();
     }
 }
 
