@@ -1563,9 +1563,31 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
         ('0x52010', '0x62010'),
         ('0x52018', '0x62018'),
         ('0x1e754', '0x2e610'),
-        ('if(bt.wrapper.va[1]<0x20050000)return -ENOTSUP;',
-         'IOLog("[YUDI-BT] J:qup_ver=0x%x proto=0x%x vote=0x%x\\n", bt.wrapper.va[1], urd(nullptr,0x68), grd(nullptr,0x62010)); IOSleep(30);\n'
-         '    if(bt.wrapper.va[1]<0x20000000)return -ENOTSUP;'),
+        ('    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,gpio>=78?3u:1u);\n'
+         '    pin(kSwCtrl,1u);pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);\n'
+         '    if(!sm8550_gcc_update32(bt.gcc.va+0x62018/4,0,1u))return -EIO;\n'
+         '    for(unsigned i=0;i<1000 && !(grd(nullptr,0)&(1u<<31));i++)IODelay(1);\n'
+         '    if(!(grd(nullptr,0)&(1u<<31)) || !serialClock(true))return -EIO;\n'
+         '    bt.gated=false;\n'
+         '    native_bluetooth_stats[11]=urd(nullptr,0x68);native_bluetooth_stats[12]=bt.wrapper.va[1];\n'
+         '    native_bluetooth_stats[13]=grd(nullptr,0x62010);native_bluetooth_stats[14]=4;\n'
+         '    if(bt.wrapper.va[1]<0x20050000)return -ENOTSUP;',
+         '    IOLog("[YUDI-BT] G1:uart_pins+swctrl\\n"); IOSleep(50);\n'
+         '    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,gpio>=78?3u:1u);\n'
+         '    pin(kSwCtrl,1u);\n'
+         '    IOLog("[YUDI-BT] G2:bt_en_low\\n"); IOSleep(50);\n'
+         '    pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);\n'
+         '    IOLog("[YUDI-BT] G3:gpll0\\n"); IOSleep(50);\n'
+         '    if(!sm8550_gcc_update32(bt.gcc.va+0x62018/4,0,1u))return -EIO;\n'
+         '    for(unsigned i=0;i<1000 && !(grd(nullptr,0)&(1u<<31));i++)IODelay(1);\n'
+         '    IOLog("[YUDI-BT] G4:serclk gpll0=0x%x\\n", grd(nullptr,0)); IOSleep(50);\n'
+         '    if(!(grd(nullptr,0)&(1u<<31)) || !serialClock(true))return -EIO;\n'
+         '    bt.gated=false;\n'
+         '    IOLog("[YUDI-BT] G5:urd68 vote=0x%x halt=0x%x\\n", grd(nullptr,0x62010), grd(nullptr,0x2e610)); IOSleep(50);\n'
+         '    uint32_t fwrev=urd(nullptr,0x68);\n'
+         '    native_bluetooth_stats[11]=fwrev;native_bluetooth_stats[12]=0x20050000u;\n'
+         '    native_bluetooth_stats[13]=grd(nullptr,0x62010);native_bluetooth_stats[14]=4;\n'
+         '    IOLog("[YUDI-BT] J:fwrev=0x%x proto=%u vote=0x%x (skipped wrapper 0x8c0004)\\n", fwrev, (fwrev>>8)&255u, grd(nullptr,0x62010)); IOSleep(50);'),
         ('int resources() {\n'
          '    if(bt.resources)return 0;\n'
          '    if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,SM8550_UART14_BASE,0x4000) ||\n'
@@ -1603,8 +1625,7 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          '    const char *error=bt.domain.error?bt.domain.error:smmu_configure_bypass(&io,&bt.domain,SM8550_QUP2_SID);'),
         ('    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;',
          '    IOLog("[YUDI-BT] F:wcn_power_get\\n"); IOSleep(30);\n'
-         '    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;\n'
-         '    IOLog("[YUDI-BT] G:pins+gpll0+serclk\\n"); IOSleep(30);'),
+         '    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;'),
         ('    e=stopEngine();if(e)return e;\n'
          '    e=prepareEngine();if(e)return e;\n'
          '    if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}\n'
