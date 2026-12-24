@@ -334,12 +334,61 @@ static void slpiBringUp() {
     }
     native_slpi_stats[0] = 4;
 
-    IOLog("[YUDI-SLPI] 5:auth+load PAS 12 -> 0x%llx\n", (unsigned long long)kSlpiBase); IOSleep(20);
-    if ((rc = authenticateHeader(gSlpiImage, kPasSlpi, kSlpiBase)) || (rc = loadSegments(gSlpiImage, kSlpiBase, kSlpiSize))) {
+    IOLog("[YUDI-SLPI] 5a:meta bytes=%llu min=0x%llx max=0x%llx span=0x%llx hash=%d\n",
+          (unsigned long long)qcom_mdt_metadata_size(&gSlpiImage.mdt),
+          (unsigned long long)gSlpiImage.mdt.min_address,
+          (unsigned long long)gSlpiImage.mdt.max_address,
+          (unsigned long long)qcom_mdt_span(&gSlpiImage.mdt),
+          gSlpiImage.mdt.hash);
+    IOSleep(25);
+
+    const uint64_t metaBytes = qcom_mdt_metadata_size(&gSlpiImage.mdt);
+    gSlpiImage.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        metaBytes, 0xfffffffffffff000ull);
+    if (!gSlpiImage.meta || gSlpiImage.meta->prepare() != kIOReturnSuccess) {
+        release(gSlpiImage); slpiFail(5, -12); slpiNote("err: ", "meta alloc failed"); return;
+    }
+    uint8_t *metaVa = static_cast<uint8_t *>(gSlpiImage.meta->getBytesNoCopy());
+    if ((rc = qcom_mdt_metadata(&gSlpiImage.mdt, fileRead, gSlpiImage.file, metaVa, metaBytes))) {
+        release(gSlpiImage); slpiFail(5, -5); slpiNote("err: ", "mdt metadata read failed"); return;
+    }
+    cleanToPoc(metaVa, metaBytes);
+    const uint64_t metaPhys = gSlpiImage.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    IOLog("[YUDI-SLPI] 5b:PAS_INIT_IMAGE(12, phys=0x%llx)\n", (unsigned long long)metaPhys);
+    IOSleep(25);
+    const ScmResult srInit = scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), kPasSlpi, metaPhys, 0);
+    IOLog("[YUDI-SLPI] 5b:rc x0=%lld x1=0x%llx\n", (long long)srInit.x0, (unsigned long long)srInit.x1);
+    IOSleep(25);
+    if (!scmOk(srInit)) {
+        release(gSlpiImage);
+        slpiFail(5, (int)(srInit.x0 ? srInit.x0 : (int64_t)srInit.x1));
+        slpiNote("err: ", "PAS_INIT_IMAGE(12) failed");
+        return;
+    }
+    const uint64_t slpiSpan = qcom_mdt_span(&gSlpiImage.mdt);
+    if (gSlpiImage.mdt.relocatable) {
+        IOLog("[YUDI-SLPI] 5c:PAS_MEM_SETUP(12, 0x%llx, span=0x%llx)\n",
+              (unsigned long long)kSlpiBase, (unsigned long long)slpiSpan);
+        IOSleep(25);
+        const ScmResult srMem = scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), kPasSlpi, kSlpiBase, slpiSpan);
+        IOLog("[YUDI-SLPI] 5c:rc x0=%lld x1=0x%llx\n", (long long)srMem.x0, (unsigned long long)srMem.x1);
+        IOSleep(25);
+        if (!scmOk(srMem)) {
+            (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
+            release(gSlpiImage);
+            slpiFail(5, (int)(srMem.x0 ? srMem.x0 : (int64_t)srMem.x1));
+            slpiNote("err: ", "PAS_MEM_SETUP(12) failed");
+            return;
+        }
+    }
+    IOLog("[YUDI-SLPI] 5d:loadSegments(0x%llx, 0x%llx)\n", (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
+    IOSleep(25);
+    if ((rc = loadSegments(gSlpiImage, kSlpiBase, kSlpiSize))) {
         (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
         release(gSlpiImage);
         slpiFail(5, rc);
-        slpiNote("err: ", "auth/load slpi failed");
+        slpiNote("err: ", "loadSegments slpi failed");
         return;
     }
     native_slpi_stats[0] = 5;
