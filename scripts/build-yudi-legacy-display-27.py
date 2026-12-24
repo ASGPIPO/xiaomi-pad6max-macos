@@ -1674,10 +1674,19 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          '        if(deadline>pollCap)deadline=pollCap;\n'
          '    }\n'
          '    if(__atomic_exchange_n(&bt.pending,0u,__ATOMIC_ACQ_REL))return;'),
+        ('int clockVote(void *,bool enabled) {\n'
+         '    if(enabled) {\n'
+         '        if(!bt.gated)return 0;',
+         'int clockVote(void *,bool enabled) {\n'
+         '    /* Keep SM8475 QUP2 SE5 UART clock live during active BT session (avoids unclocked SE5 SError & GPIO79 wake-IRQ races). */\n'
+         '    (void)enabled;\n'
+         '    return 0;\n'
+         '    if(enabled) {\n'
+         '        if(!bt.gated)return 0;'),
         ('    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;',
-         '    IOLog("[YUDI-BT] O2:calling qbt_boot(3200000)\\n"); IOSleep(30);\n'
+         '    IOLog("[YUDI-BT] O2:calling qbt_boot(3200000)\\n");\n'
          '    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;\n'
-         '    IOLog("[YUDI-BT] P:qbt_boot rc=%d\\n", e); IOSleep(30);'),
+         '    IOLog("[YUDI-BT] P:qbt_boot rc=%d\\n", e);'),
         ('    if(wifi>=2) {\n'
          '        uint64_t end=nowNs(nullptr)+15000000000ULL;\n'
          '        while(nowNs(nullptr)<end) {\n'
