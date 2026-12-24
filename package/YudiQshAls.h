@@ -162,7 +162,7 @@ static inline size_t qsh_pb_encode_suid_lookup_ex(uint8_t *out, size_t cap, cons
     while (data_type && data_type[slen]) slen++;
     qshpb_writer_init(&iw, inner, sizeof inner);
     qshpb_put_bytes(&iw, 1u, (const uint8_t *)data_type, slen);
-    qshpb_put_bool(&iw, 2u, 0); /* register_updates = false */
+    qshpb_put_bool(&iw, 2u, 1); /* register_updates = true so late-probed sensors push SUIDs */
     qshpb_put_bool(&iw, 3u, default_only ? 1 : 0);
     if (iw.err != QSHPB_OK) return 0u;
     return qsh_pb_encode_client_req_ex(out, cap, s, QSH_MSGID_SUID_REQ, client_proc, delivery, inner, iw.pos);
