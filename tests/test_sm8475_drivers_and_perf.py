@@ -272,8 +272,9 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         slpi_h = (REPO / "package" / "YudiSlpi.h").read_text(encoding="utf-8")
         self.assertIn("kPasSlpi = 12u", slpi_h)
         self.assertIn("0x88000000ULL", slpi_h)
-        self.assertIn("kSlpiItemOut = 481u", slpi_h)
-        self.assertIn("kSlpiItemIn  = 430u", slpi_h)
+        self.assertIn("kSlpiItemIn  = 481u", slpi_h)
+        self.assertIn("kSlpiItemOut = 430u", slpi_h)
+        self.assertIn("slpiCopyToDevice(", slpi_h)
         run_host_c(
             r'''
             #include <assert.h>

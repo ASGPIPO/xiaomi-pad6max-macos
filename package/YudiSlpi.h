@@ -29,8 +29,8 @@ constexpr uint64_t kSlpiBase = 0x88000000ULL;
 constexpr uint64_t kSlpiSize = 0x01900000ULL;
 constexpr uint32_t kPasSlpi = 12u;
 constexpr uint32_t kSlpiRemotePid = 3u;
-constexpr uint16_t kSlpiItemOut = 481u;   /* 0x1e1 smp2p-dsps out */
-constexpr uint16_t kSlpiItemIn  = 430u;   /* 0x1ae smp2p-dsps in */
+constexpr uint16_t kSlpiItemIn  = 481u;   /* 0x1e1 smp2p-dsps IN (first cell of qcom,smem) */
+constexpr uint16_t kSlpiItemOut = 430u;   /* 0x1ae smp2p-dsps OUT (second cell of qcom,smem) */
 constexpr uint16_t kSlpiItemCrash = 424u; /* sm8450_slpi_resource crash_reason_smem */
 constexpr uint32_t kSlpiIpccClient = 4u;  /* IPCC client 4 (dsps/slpi) */
 constexpr uint32_t kSlpiQrtrPort = 0x4010u;
@@ -243,10 +243,19 @@ static void slpiQrtrServlocRx(void *, QcomQrtr *q, uint32_t port, uint32_t node,
 }
 
 static void slpiScanQrtrServices() {
+    static uint32_t lastCnt = 0;
     const uint32_t cnt = gSlpiQrtr.remote_count;
     native_slpi_stats[12] = (int32_t)cnt;
     for (uint32_t i = 0; i < cnt && i < 16u; ++i) {
         native_slpi_svcs[i] = gSlpiQrtr.remote[i].service;
+    }
+    if (cnt != lastCnt) {
+        for (uint32_t i = lastCnt; i < cnt && i < 16u; ++i) {
+            IOLog("[YUDI-SLPI] qrtr svc=%u inst=0x%x node=%u port=%u\n",
+                  gSlpiQrtr.remote[i].service, gSlpiQrtr.remote[i].instance,
+                  gSlpiQrtr.remote[i].node, gSlpiQrtr.remote[i].port);
+        }
+        lastCnt = cnt;
     }
     if (!gSlpiSvc400Up) {
         const int idx = qcom_qrtr_find_remote(&gSlpiQrtr, QSH_SNS_CLIENT_SVC_ID);
@@ -257,6 +266,8 @@ static void slpiScanQrtrServices() {
             native_slpi_stats[13] = (int32_t)gSlpiSvc400Node;
             native_slpi_stats[14] = (int32_t)gSlpiSvc400Port;
             if (native_slpi_stats[0] < 10) native_slpi_stats[0] = 10;
+            IOLog("[YUDI-SLPI] SNS_CLIENT_SVC(400) UP at (%u,%u) -> querying ALS & Accel!\n",
+                  gSlpiSvc400Node, gSlpiSvc400Port);
             slpiQuerySensors();
         }
     }
@@ -332,7 +343,7 @@ static void slpiBringUp() {
     }
 
     rc = slpiAllocItem(kSlpiItemOut, QCOM_SMP2P_ITEM_BYTES);
-    if (rc) { release(gSlpiImage); slpiFail(3, rc); slpiNote("err: ", "alloc smp2p out 481 failed"); return; }
+    if (rc) { release(gSlpiImage); slpiFail(3, rc); slpiNote("err: ", "alloc smp2p out 430 failed"); return; }
     volatile uint8_t *outItem = slpiItem(kSlpiItemOut, nullptr);
     if (!outItem) { release(gSlpiImage); slpiFail(3, -2); return; }
     qcom_smp2p_init_out(&gSlpiP2p, reinterpret_cast<volatile uint32_t *>(outItem), 0, kSlpiRemotePid);
@@ -487,7 +498,7 @@ static void slpiBringUp() {
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, txSz};
     const QcomGlinkFifo rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gSlpiGlink, tx, rx, slpiKickGlink, nullptr);
-    gSlpiRxBuf = static_cast<uint8_t *>(IOMallocData(0x2000u * 4u));
+    gSlpiRxBuf = static_cast<uint8_t *>(IOMallocData(0x4400u * 4u));
     if (!gSlpiRxBuf) { slpiFail(8, -12); return; }
 
     qcom_qrtr_init(&gSlpiQrtr, 1u, slpiQrtrSendRaw, nullptr);
@@ -495,7 +506,7 @@ static void slpiBringUp() {
     (void)qcom_qrtr_add_service(&gSlpiQrtr, 0u, 0u, kSlpiQrtrPort, slpiQrtrSnsRx, nullptr);
 
     static const QcomGlinkClient kGlue = {slpiIpcrtrState, slpiIpcrtrRx};
-    gSlpiIpcrtr = qcom_glink_channel(&gSlpiGlink, "IPCRTR", 0x2000u, 4u, gSlpiRxBuf, &kGlue, nullptr, 1);
+    gSlpiIpcrtr = qcom_glink_channel(&gSlpiGlink, "IPCRTR", 0x4400u, 4u, gSlpiRxBuf, &kGlue, nullptr, 1);
     gSlpiGlinkStarted = true;
     slpiServiceGlink();
     IOLog("[YUDI-SLPI] READY in %d ms! slave=0x%x glink_ver=%d\n",
