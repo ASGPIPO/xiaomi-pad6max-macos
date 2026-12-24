@@ -140,11 +140,11 @@ static void slpiServiceSmp2p() {
         }
     }
     if (!gSlpiP2p.in) return;
-    const int idx = qcom_smp2p_find_in(&gSlpiP2p, "slave-kernel");
-    if (idx >= 0) {
-        gSlpiSlave = qcom_smp2p_in_value(&gSlpiP2p, idx);
-        native_slpi_stats[3] = (int32_t)gSlpiSlave;
-    }
+    uint32_t value = 0, changed = 0;
+    if (qcom_smp2p_service(&gSlpiP2p, "slave-kernel", &value, &changed)) slpiKickSmp2p();
+    gSlpiSlave = value;
+    native_slpi_stats[3] = (int32_t)gSlpiSlave;
+    if (changed & value & kFatal) slpiReadCrashReason();
 }
 
 static int slpiQrtrSendRaw(void *, const uint8_t *pkt, uint32_t len) {
@@ -286,6 +286,24 @@ static void slpiServiceGlink() {
     if (gSlpiGlink.version_agreed && native_slpi_stats[0] < 8) native_slpi_stats[0] = 8;
 }
 
+static void slpiCopyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t k = 0;
+    while (k < n && (((uintptr_t)(dst + k)) & 7u)) {
+        dst[k] = src[k];
+        ++k;
+    }
+    while (k + 8u <= n) {
+        uint64_t v = 0;
+        memcpy(&v, src + k, 8);
+        *reinterpret_cast<volatile uint64_t *>(dst + k) = v;
+        k += 8u;
+    }
+    while (k < n) {
+        dst[k] = src[k];
+        ++k;
+    }
+}
+
 static void slpiBringUp() {
     IOLog("[YUDI-SLPI] 1:smem_part(0,3)\n"); IOSleep(20);
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSlpiRemotePid, &gSlpiPart)) {
@@ -383,9 +401,8 @@ static void slpiBringUp() {
         }
     }
     IOLog("[YUDI-SLPI] 5d:slpiLoadSegments(0x%llx, 0x%llx)\n", (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
-    IOSleep(25);
     {
-        /* 4 KiB single-page static bounce buffer + per-segment trace to pinpoint any faulting address/segment. */
+        /* 4 KiB single-page static bounce buffer + strictly-aligned Device-safe copy (no unaligned stp q on Device memory!). */
         static uint8_t gSlpiBounce[4096] __attribute__((aligned(4096)));
         unsigned loadedSegs = 0;
         rc = 0;
@@ -394,10 +411,6 @@ static void slpiBringUp() {
             uint64_t at = 0;
             if (!s.load) continue;
             if (qcom_mdt_place(&gSlpiImage.mdt, i, kSlpiBase, kSlpiSize, &at)) { rc = -7; break; }
-            IOLog("[YUDI-SLPI] seg=%u phys=0x%llx off=0x%llx fsz=0x%llx msz=0x%llx\n",
-                  i, (unsigned long long)(kSlpiBase + at), (unsigned long long)s.file_offset,
-                  (unsigned long long)s.file_size, (unsigned long long)s.memory_size);
-            IOSleep(20);
             for (uint64_t done = 0; !rc && done < s.memory_size;) {
                 const size_t n = (s.memory_size - done < sizeof(gSlpiBounce))
                     ? (size_t)(s.memory_size - done) : sizeof(gSlpiBounce);
@@ -413,17 +426,15 @@ static void slpiBringUp() {
                 Window slice = {};
                 if (phys < kSlpiBase || phys - kSlpiBase > kSlpiSize || n > kSlpiSize - (phys - kSlpiBase) ||
                     !mapWindow(slice, page, span, kIOMapWriteCombineCache)) { rc = -12; break; }
-                memcpy(const_cast<uint8_t *>(slice.va) + off, gSlpiBounce, n);
+                slpiCopyToDevice(slice.va + off, gSlpiBounce, n);
                 __asm__ volatile("dsb sy" ::: "memory");
                 unmap(slice);
                 done += n;
             }
-            IOLog("[YUDI-SLPI] seg=%u OK rc=%d\n", i, rc);
-            IOSleep(10);
             ++loadedSegs;
         }
         IOLog("[YUDI-SLPI] 5d6:done rc=%d segs=%u\n", rc, loadedSegs);
-        IOSleep(25);
+        IOSleep(15);
     }
     if (rc) {
         (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
