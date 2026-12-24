@@ -1723,7 +1723,9 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          '}'),
     ):
         require(old_s in bt_probe_cpp, f'BluetoothProbe.cpp missing pattern: {old_s[:60]}')
-        bt_probe_cpp = bt_probe_cpp.replace(old_s, new_s, 1)
+        bt_probe_cpp = bt_probe_cpp.replace(old_s, new_s)
+    require('0x52010' not in bt_probe_cpp and '0x52018' not in bt_probe_cpp and '0x1e754' not in bt_probe_cpp,
+            'BluetoothProbe.cpp still has unpatched SM8550 GCC offsets')
     (BT_OUT / 'BluetoothProbe.cpp').write_text(bt_probe_cpp)
 
     qbt_inc = (
