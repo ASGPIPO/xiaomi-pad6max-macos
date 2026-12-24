@@ -24,9 +24,13 @@ constexpr uint16_t kSlpiFrpcStreams[] = { 0x541u, 0x542u, 0x543u };
 constexpr uint32_t kSlpiFrpcRxMax = 256u;
 constexpr uint32_t kSlpiRwSlots = 64u;
 constexpr uint32_t kSlpiRwMaxBytes = 32768u;
+/* Dedicated <4 GiB low-DRAM window inside DXE Heap (0xF8000000..0xFFC00000),
+ * 1 MiB above YudiAudioProbe's verified kLowBuffer (0xFB000000, 64 KiB). */
+constexpr uint64_t kSlpiLowDmaPa  = 0xfb100000ULL;
+constexpr uint64_t kSlpiLowHeapPa = 0xfb110000ULL;
 
 struct SlpiFrpcDma {
-    IOBufferMemoryDescriptor *desc = nullptr;
+    IOMemoryMap *map = nullptr;
     uint8_t *va = nullptr;
     uint64_t pa = 0;
     size_t bytes = 0;
@@ -70,22 +74,16 @@ static void slpiSmmuWr(void *ctx, unsigned off, uint32_t val) {
     wr(*w, off, val);
 }
 
-static bool slpiFrpcAllocDma32(SlpiFrpcDma &d, size_t bytes) {
-    d.desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
-        bytes, 0xfffff000ULL);
-    if (!d.desc) return false;
-    if (d.desc->prepare() != kIOReturnSuccess) {
-        d.desc->release(); d.desc = nullptr; return false;
-    }
-    IOByteCount segLen = 0;
-    const addr64_t pa = d.desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-    if (!pa || pa + bytes > 0x100000000ULL || segLen < bytes || (pa & 0xfffu) != 0u) {
-        d.desc->complete(); d.desc->release(); d.desc = nullptr; return false;
-    }
-    d.va = static_cast<uint8_t *>(d.desc->getBytesNoCopy());
-    d.pa = static_cast<uint64_t>(pa);
+static bool slpiFrpcMapDma32(SlpiFrpcDma &d, uint64_t pa, size_t bytes) {
+    if (!pa || !bytes || (pa & 0xfffu) != 0u || pa > 0x100000000ULL || bytes > 0x100000000ULL - pa) return false;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, bytes);
+    if (!mem) return false;
+    /* Normal cacheable RAM mapping + explicit cleanToPoc() guarantees both ARM64 alignment safety and DMA coherence. */
+    d.map = mem->map(kIOMapAnywhere | kIOMapCopybackCache);
+    mem->release();
+    if (!d.map) return false;
+    d.va = reinterpret_cast<uint8_t *>(d.map->getVirtualAddress());
+    d.pa = pa;
     d.bytes = bytes;
     bzero(d.va, bytes);
     cleanToPoc(d.va, bytes);
@@ -390,9 +388,10 @@ static void slpiFrpcRx(void *, QcomGlinkChannel *, const uint8_t *rx, uint32_t l
 }
 
 static void slpiFrpcInitAndAttach() {
-    if (!slpiFrpcAllocDma32(gSlpiFrpc.dma, QCOM_FASTRPC_PAGE_SIZE) ||
-        !slpiFrpcAllocDma32(gSlpiFrpc.heap, FLIS_HEAP_MIN_BYTES)) {
-        IOLog("[YUDI-SLPI-FRPC] allocDma32 failed!\n");
+    if (!slpiFrpcMapDma32(gSlpiFrpc.dma, kSlpiLowDmaPa, QCOM_FASTRPC_PAGE_SIZE) ||
+        !slpiFrpcMapDma32(gSlpiFrpc.heap, kSlpiLowHeapPa, FLIS_HEAP_MIN_BYTES)) {
+        IOLog("[YUDI-SLPI-FRPC] mapDma32(0x%llx/0x%llx) failed!\n",
+              (unsigned long long)kSlpiLowDmaPa, (unsigned long long)kSlpiLowHeapPa);
         native_slpi_frpc[0] = -1;
         return;
     }
