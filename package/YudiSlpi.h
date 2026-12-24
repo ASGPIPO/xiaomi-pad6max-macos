@@ -9,7 +9,7 @@
 
 extern "C" {
 #include "QcomQrtr.h"
-#include "QcomQshAls.h"
+#include "YudiQshAls.h"
 volatile int32_t native_slpi_stats[16];
 /* [0] stage (0 idle, 1 part, 2 fw, 3 smp2p, 4 rails, 5 loaded, 6 started, 7 ready, 8 glink, 9 qrtr,
  *            10 svc400, 11 suid_req, 12 streaming, <0 error stage),
