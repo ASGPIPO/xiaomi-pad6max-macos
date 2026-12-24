@@ -4,7 +4,9 @@ ADSP_REPLS = [
     ('extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));',
      'extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));\n'
      'extern "C" bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));\n'
-     'extern "C" void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));'),
+     'extern "C" void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));\n'
+     'extern "C" volatile int32_t native_slpi_stats[16];\n'
+     'namespace { static void yudi_slpi_tick(); }'),
     ('constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x408000, kAoss = 0xc300000;\n'
      'constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;\n'
      'constexpr uint64_t kAdspBase = 0x9ea00000, kAdspSize = 0x4680000, kDtbBase = 0x9e980000, kDtbSize = 0x80000;',
@@ -253,8 +255,10 @@ ADSP_REPLS = [
      '        if (gPolledIpcc) {\n'
      '            uint32_t ev = waitEvents(5u);\n'
      '            service(ev | kEvSmp2p | kEvGlink | (pending ? kEvSend : 0u));\n'
+     '            yudi_slpi_tick();\n'
      '        } else {\n'
      '            service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));\n'
+     '            yudi_slpi_tick();\n'
      '        }'),
     ('    if (!gClientLock || !name || !client || !intent_size || !intent_count || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS) return nullptr;',
      '    if (!gClientLock) gClientLock = IOLockAlloc();\n'
@@ -271,6 +275,9 @@ ADSP_REPLS = [
      '        if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;\n'
      '        else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;\n'
      '        else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;\n'
+     '        else if (id == qcom_ipcc_id(4u, QCOM_IPCC_SIGNAL_SMP2P) || id == qcom_ipcc_id(4u, QCOM_IPCC_SIGNAL_GLINK_QMP)) {\n'
+     '            native_slpi_stats[2] = native_slpi_stats[2] + 1;\n'
+     '        }\n'
      '    }\n'
      '    return bits;\n'
      '}'),
@@ -373,8 +380,10 @@ ADSP_REPLS = [
      '        if (gPolledIpcc) {\n'
      '            uint32_t ev = waitEvents(5u);\n'
      '            service(ev | kEvSmp2p | kEvGlink | (pending ? kEvSend : 0u));\n'
+     '            yudi_slpi_tick();\n'
      '        } else {\n'
      '            service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));\n'
+     '            yudi_slpi_tick();\n'
      '        }\n'
      '    }\n'
      '}\n'
@@ -518,6 +527,7 @@ ADSP_REPLS = [
      '    snprintf(out, cap, "ph unknown %u (valid 1..14)", ph);\n'
      '    return -22;\n'
      '}\n'
+     '#include "YudiSlpi.h"\n'
      'extern "C" int yudi_adsp_launch(uint32_t mode) {\n'
      '    if ((mode != 1 && mode != 2) || native_adsp_stats[0]) return -16;\n'
      '    gForceMode = mode;\n'

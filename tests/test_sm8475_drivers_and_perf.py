@@ -268,6 +268,68 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             '''
         )
 
+    def test_slpi_f32_milli_and_orientation_c(self) -> None:
+        slpi_h = (REPO_ROOT / "package" / "YudiSlpi.h").read_text(encoding="utf-8")
+        self.assertIn("kPasSlpi = 12u", slpi_h)
+        self.assertIn("0x88000000ULL", slpi_h)
+        self.assertIn("kSlpiItemOut = 481u", slpi_h)
+        self.assertIn("kSlpiItemIn  = 430u", slpi_h)
+        run_host_c(
+            r'''
+            #include <assert.h>
+            #include <stdint.h>
+            #include <stdlib.h>
+
+            static int32_t slpiF32BitsToMilli(uint32_t bits) {
+                const int neg = (bits >> 31) != 0u;
+                const int exp = (int)((bits >> 23) & 0xffu) - 127;
+                const uint32_t frac = bits & 0x7fffffu;
+                if (exp == 128) return 0;
+                if (exp == -127 && frac == 0u) return 0;
+                uint64_t sig = (exp == -127) ? (uint64_t)frac : ((uint64_t)0x800000u | (uint64_t)frac);
+                int shift = (exp == -127 ? -126 : exp) - 23;
+                uint64_t scaled = sig * 1000ULL;
+                if (shift >= 0) {
+                    if (shift > 20) return neg ? -1000000 : 1000000;
+                    scaled <<= shift;
+                } else {
+                    const int rsh = -shift;
+                    if (rsh >= 63) return 0;
+                    scaled >>= rsh;
+                }
+                if (scaled > 1000000ULL) scaled = 1000000ULL;
+                return neg ? -(int32_t)scaled : (int32_t)scaled;
+            }
+            static int32_t slpiAccelToOrientation(int32_t ax, int32_t ay, int32_t az) {
+                const int32_t aax = ax < 0 ? -ax : ax;
+                const int32_t aay = ay < 0 ? -ay : ay;
+                const int32_t aaz = az < 0 ? -az : az;
+                if (aaz > 7500 && aax < 4500 && aay < 4500) return -1;
+                if (aax >= aay && aax > 4000) return ax > 0 ? 90 : 270;
+                if (aay > aax && aay > 4000) return ay > 0 ? 0 : 180;
+                return -1;
+            }
+            int main(void) {
+                /* +9.81f = 0x411cf5c3 -> ~9809..9810 */
+                int32_t g = slpiF32BitsToMilli(0x411cf5c3u);
+                assert(abs(g - 9810) <= 2);
+                /* -9.81f = 0xc11cf5c3 -> ~-9810 */
+                int32_t ng = slpiF32BitsToMilli(0xc11cf5c3u);
+                assert(abs(ng + 9810) <= 2);
+                /* 0.0f = 0x0, NaN = 0x7fc00000 */
+                assert(slpiF32BitsToMilli(0u) == 0);
+                assert(slpiF32BitsToMilli(0x7fc00000u) == 0);
+                /* Orientations */
+                assert(slpiAccelToOrientation(0, 0, 9810) == -1);
+                assert(slpiAccelToOrientation(0, 9810, 0) == 0);
+                assert(slpiAccelToOrientation(9810, 0, 0) == 90);
+                assert(slpiAccelToOrientation(0, -9810, 0) == 180);
+                assert(slpiAccelToOrientation(-9810, 0, 0) == 270);
+                return 0;
+            }
+            '''
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

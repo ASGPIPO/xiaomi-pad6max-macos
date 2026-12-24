@@ -93,6 +93,11 @@ extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_boot_state[12] __attribute__((weak_import));
 int yudi_bt_launch(unsigned logLevel) __attribute__((weak_import));
+int yudi_slpi_launch(void) __attribute__((weak_import));
+extern volatile int32_t native_slpi_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_slpi_accel[8] __attribute__((weak_import));
+extern volatile uint32_t native_slpi_svcs[16] __attribute__((weak_import));
+extern char native_slpi_text[128] __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
 }
 
@@ -1093,6 +1098,42 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint(buf);
         } else {
             conPrint("sleep: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "slpi start")) {
+        if (yudi_slpi_launch) {
+            const int rc = yudi_slpi_launch();
+            snprintf(buf, sizeof(buf), "slpi_launch rc=%d\r\n", rc);
+            conPrint(buf);
+        } else {
+            conPrint("slpi start: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "slpi")) {
+        if (&native_slpi_stats && &native_slpi_accel) {
+            snprintf(buf, sizeof(buf),
+                     "slpi st=%d err=%d ipcc=%d slave=0x%x fw_kb=%d ms=%d glink=(%d,%d) qrtr=(%d,%d) svcs=%d s400=(%d,%d) ind=%d\r\n",
+                     native_slpi_stats[0], native_slpi_stats[1], native_slpi_stats[2], native_slpi_stats[3],
+                     native_slpi_stats[4], native_slpi_stats[5], native_slpi_stats[6], native_slpi_stats[7],
+                     native_slpi_stats[8], native_slpi_stats[9], native_slpi_stats[12],
+                     native_slpi_stats[13], native_slpi_stats[14], native_slpi_stats[15]);
+            conPrint(buf);
+            snprintf(buf, sizeof(buf),
+                     "slpi_sns als=(mlux=%d n=%d suid=%d) accel=(%d,%d,%d rot=%d n=%d suid=%d) qerr=0x%x txt=\"%s\"\r\n",
+                     native_slpi_stats[10], native_slpi_stats[11], native_slpi_accel[5],
+                     native_slpi_accel[0], native_slpi_accel[1], native_slpi_accel[2],
+                     native_slpi_accel[3], native_slpi_accel[4], native_slpi_accel[6],
+                     native_slpi_accel[7], (&native_slpi_text ? native_slpi_text : ""));
+            conPrint(buf);
+            if (&native_slpi_svcs && native_slpi_stats[12] > 0) {
+                const int cnt = native_slpi_stats[12] < 16 ? native_slpi_stats[12] : 16;
+                int pos = snprintf(buf, sizeof(buf), "slpi_svcs:");
+                for (int i = 0; i < cnt && pos < (int)sizeof(buf) - 12; ++i) {
+                    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %u", native_slpi_svcs[i]);
+                }
+                snprintf(buf + pos, sizeof(buf) - (size_t)pos, "\r\n");
+                conPrint(buf);
+            }
+        } else {
+            conPrint("slpi: unavailable\r\n");
         }
     } else if (!strcmp(cmd, "slpi check")) {
         if (yudi_modem_read_file) {

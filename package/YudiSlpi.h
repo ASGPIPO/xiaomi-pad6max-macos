@@ -1,0 +1,418 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Opt-in SM8475 SLPI (PAS 12, slpi_region@0x88000000 + 0x1900000, remote-pid 3, IPCC client 4)
+ * bring-up + QRTR SNS_CLIENT_SVC (400) client for ALS (ambient_light) and Gravity/Accel (accel).
+ * Included inside AdspProbe.cpp's anonymous namespace so SLPI shares SMEM/IPCC/SCM/RPMh on the
+ * single polled adspThread with zero lock/doorbell contention. Default OFF (invoked via Port 0
+ * `slpi start` or boot-arg `slpi=1`). */
+#ifndef YUDI_SLPI_H
+#define YUDI_SLPI_H
+
+extern "C" {
+#include "QcomQrtr.h"
+#include "QcomQshAls.h"
+volatile int32_t native_slpi_stats[16];
+/* [0] stage (0 idle, 1 part, 2 fw, 3 smp2p, 4 rails, 5 loaded, 6 started, 7 ready, 8 glink, 9 qrtr,
+ *            10 svc400, 11 suid_req, 12 streaming, <0 error stage),
+ * [1] last err, [2] ipcc doorbells, [3] slave bits, [4] fw_kb, [5] ready_ms,
+ * [6] glink rx, [7] glink tx, [8] qrtr rx, [9] qrtr tx,
+ * [10] als millilux, [11] als samples, [12] remote svc count, [13] svc400 node, [14] svc400 port, [15] qmi ind count */
+volatile int32_t native_slpi_accel[8];
+/* [0] ax_mm_s2, [1] ay_mm_s2, [2] az_mm_s2, [3] orientation_deg (0/90/180/270, -1 flat/unknown),
+ * [4] accel samples, [5] als_has_suid, [6] accel_has_suid, [7] last_qmi_err */
+volatile uint32_t native_slpi_svcs[16];
+char native_slpi_text[128];
+}
+
+namespace {
+
+constexpr uint64_t kSlpiBase = 0x88000000ULL;
+constexpr uint64_t kSlpiSize = 0x01900000ULL;
+constexpr uint32_t kPasSlpi = 12u;
+constexpr uint32_t kSlpiRemotePid = 3u;
+constexpr uint16_t kSlpiItemOut = 481u;   /* 0x1e1 smp2p-dsps out */
+constexpr uint16_t kSlpiItemIn  = 430u;   /* 0x1ae smp2p-dsps in */
+constexpr uint16_t kSlpiItemCrash = 424u; /* sm8450_slpi_resource crash_reason_smem */
+constexpr uint32_t kSlpiIpccClient = 4u;  /* IPCC client 4 (dsps/slpi) */
+constexpr uint32_t kSlpiQrtrPort = 0x4010u;
+
+static volatile uint32_t gSlpiStartReq = 0;
+static bool gSlpiBooted = false;
+static bool gSlpiGlinkStarted = false;
+static QcomSmemPartition gSlpiPart = {};
+static QcomSmp2p gSlpiP2p = {};
+static int gSlpiStopEntry = -1;
+static uint32_t gSlpiSlave = 0;
+static QcomGlink gSlpiGlink = {};
+static QcomGlinkChannel *gSlpiIpcrtr = nullptr;
+static uint8_t *gSlpiRxBuf = nullptr;
+static QcomQrtr gSlpiQrtr = {};
+static uint16_t gSlpiQmiTxn = 0;
+static uint32_t gSlpiSvc400Node = 0, gSlpiSvc400Port = 0;
+static bool gSlpiSvc400Up = false;
+static QshSuid gSlpiAlsSuid = {}, gSlpiAccelSuid = {};
+static bool gSlpiHasAls = false, gSlpiHasAccel = false;
+static bool gSlpiAlsEnabled = false, gSlpiAccelEnabled = false;
+
+static void slpiNote(const char *prefix, const char *txt) {
+    size_t at = 0;
+    for (; prefix[at] && at < sizeof(native_slpi_text) - 1; ++at) native_slpi_text[at] = prefix[at];
+    for (size_t i = 0; txt && txt[i] && at < sizeof(native_slpi_text) - 1; ++i) native_slpi_text[at++] = txt[i];
+    native_slpi_text[at] = 0;
+}
+
+static void slpiFail(int st, int err) {
+    native_slpi_stats[1] = err;
+    native_slpi_stats[0] = -st;
+}
+
+static volatile uint8_t *slpiItem(uint16_t id, uint32_t *size) {
+    uint32_t at = 0, bytes = 0;
+    if (qcom_smem_find(&gSmem, &gSlpiPart, id, &at, &bytes)) return nullptr;
+    if (size) *size = bytes;
+    return gSmemW.va + at;
+}
+
+static int slpiAllocItem(uint16_t id, uint32_t size) {
+    if (!lockSmem()) return -16;
+    const int rc = qcom_smem_alloc(&gSmem, &gSlpiPart, id, size);
+    unlockSmem();
+    return rc == QcomSmemExists ? 0 : rc;
+}
+
+static void slpiReadCrashReason() {
+    QcomSmemPartition global;
+    uint32_t at = 0, size = 0;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+        qcom_smem_find(&gSmem, &global, kSlpiItemCrash, &at, &size) || !size)
+        return;
+    char txt[96];
+    size_t n = 0;
+    for (; n < sizeof(txt) - 1 && n < size; ++n) {
+        const char c = (char)gSmemW.va[at + n];
+        if (!c) break;
+        txt[n] = (c >= 32 && c < 127) ? c : '.';
+    }
+    txt[n] = 0;
+    if (n) slpiNote("crash: ", txt);
+}
+
+/* Pure-integer IEEE-754 float32 -> signed milli-units (e.g. m/s^2 -> mm/s^2), zero FP registers. */
+static inline int32_t slpiF32BitsToMilli(uint32_t bits) {
+    const int neg = (bits >> 31) != 0u;
+    const int exp = (int)((bits >> 23) & 0xffu) - 127;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 128) return 0; /* NaN / Inf */
+    if (exp == -127 && frac == 0u) return 0;
+    uint64_t sig = (exp == -127) ? (uint64_t)frac : ((uint64_t)0x800000u | (uint64_t)frac);
+    int shift = (exp == -127 ? -126 : exp) - 23;
+    uint64_t scaled = sig * 1000ULL;
+    if (shift >= 0) {
+        if (shift > 20) return neg ? -1000000 : 1000000;
+        scaled <<= shift;
+    } else {
+        const int rsh = -shift;
+        if (rsh >= 63) return 0;
+        scaled >>= rsh;
+    }
+    if (scaled > 1000000ULL) scaled = 1000000ULL;
+    return neg ? -(int32_t)scaled : (int32_t)scaled;
+}
+
+static inline int32_t slpiAccelToOrientation(int32_t ax, int32_t ay, int32_t az) {
+    const int32_t aax = ax < 0 ? -ax : ax;
+    const int32_t aay = ay < 0 ? -ay : ay;
+    const int32_t aaz = az < 0 ? -az : az;
+    if (aaz > 7500 && aax < 4500 && aay < 4500) return -1; /* lying flat */
+    if (aax >= aay && aax > 4000) return ax > 0 ? 90 : 270;
+    if (aay > aax && aay > 4000) return ay > 0 ? 0 : 180;
+    return -1;
+}
+
+static void slpiKickGlink(void *) { ring(kSlpiIpccClient, QCOM_IPCC_SIGNAL_GLINK_QMP); }
+static void slpiKickSmp2p() { ring(kSlpiIpccClient, QCOM_IPCC_SIGNAL_SMP2P); }
+
+static void slpiServiceSmp2p() {
+    if (!gSlpiP2p.in) {
+        volatile uint8_t *in = slpiItem(kSlpiItemIn, nullptr);
+        if (in && !qcom_smp2p_check_in(reinterpret_cast<volatile uint32_t *>(in), 0, kSlpiRemotePid)) {
+            gSlpiP2p.in = reinterpret_cast<volatile uint32_t *>(in);
+        }
+    }
+    if (!gSlpiP2p.in) return;
+    const int idx = qcom_smp2p_find_in(&gSlpiP2p, "slave-kernel");
+    if (idx >= 0) {
+        gSlpiSlave = qcom_smp2p_in_value(&gSlpiP2p, idx);
+        native_slpi_stats[3] = (int32_t)gSlpiSlave;
+    }
+}
+
+static int slpiQrtrSendRaw(void *, const uint8_t *pkt, uint32_t len) {
+    if (!gSlpiIpcrtr || !gSlpiIpcrtr->up) return -1;
+    const int rc = qcom_glink_send(&gSlpiGlink, gSlpiIpcrtr, pkt, len);
+    if (rc == QcomGlinkOk) native_slpi_stats[9] = native_slpi_stats[9] + 1;
+    return rc == QcomGlinkOk ? 0 : -1;
+}
+
+static int slpiSendPb(const uint8_t *pb, size_t pb_len) {
+    if (!gSlpiSvc400Up || !pb || !pb_len || pb_len > 360u) return -1;
+    uint8_t qmi[384];
+    const size_t qlen = qsh_qmi_encode_sns_req(qmi, sizeof(qmi), ++gSlpiQmiTxn, pb, (uint16_t)pb_len);
+    if (!qlen) return -1;
+    return qcom_qrtr_send_data(&gSlpiQrtr, kSlpiQrtrPort, gSlpiSvc400Node, gSlpiSvc400Port, qmi, (uint32_t)qlen);
+}
+
+static void slpiQuerySensors() {
+    uint8_t pb[160];
+    size_t n = qsh_pb_encode_suid_lookup(pb, sizeof(pb), "ambient_light");
+    if (n) (void)slpiSendPb(pb, n);
+    n = qsh_pb_encode_suid_lookup(pb, sizeof(pb), "accel");
+    if (n) (void)slpiSendPb(pb, n);
+    if (native_slpi_stats[0] < 11) native_slpi_stats[0] = 11;
+}
+
+static void slpiQrtrSnsRx(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t, const uint8_t *data, uint32_t length) {
+    if (!data || !length) return;
+    if (data[0] == QSH_QMI_TYPE_RESP) {
+        uint32_t res_err = 0;
+        if (qsh_qmi_extract_resp_err(data, length, &res_err) == 0) native_slpi_accel[7] = (int32_t)res_err;
+        return;
+    }
+    if (data[0] != QSH_QMI_TYPE_IND) return;
+    const uint8_t *pb = nullptr;
+    size_t pb_len = 0;
+    uint64_t cid = 0;
+    if (qsh_qmi_extract_ind_pb(data, length, &cid, &pb, &pb_len) != 0) return;
+    native_slpi_stats[15] = native_slpi_stats[15] + 1;
+
+    QshEventParsed ev;
+    if (qsh_pb_parse_client_event(pb, pb_len, &ev) != 0) return;
+
+    if (ev.has_suid_resp) {
+        if (!strcmp(ev.suid_data_type, "ambient_light") && (ev.found_suid.low || ev.found_suid.high) && !gSlpiHasAls) {
+            gSlpiAlsSuid = ev.found_suid;
+            gSlpiHasAls = true;
+            native_slpi_accel[5] = 1;
+            uint8_t req[128];
+            const size_t n = qsh_pb_encode_on_change_enable(req, sizeof(req), gSlpiAlsSuid);
+            if (n && slpiSendPb(req, n) == 0) gSlpiAlsEnabled = true;
+        } else if (!strcmp(ev.suid_data_type, "accel") && (ev.found_suid.low || ev.found_suid.high) && !gSlpiHasAccel) {
+            gSlpiAccelSuid = ev.found_suid;
+            gSlpiHasAccel = true;
+            native_slpi_accel[6] = 1;
+            uint8_t req[128];
+            const size_t n = qsh_pb_encode_sensor_cfg_ex(req, sizeof(req), gSlpiAccelSuid,
+                                                         0x41200000u /* 10.0f Hz */,
+                                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP);
+            if (n && slpiSendPb(req, n) == 0) gSlpiAccelEnabled = true;
+        }
+        return;
+    }
+
+    if (ev.has_sensor_data && ev.data_count >= 1u) {
+        if (gSlpiHasAls && qsh_suid_eq(ev.src_suid, gSlpiAlsSuid)) {
+            uint32_t mlux = 0;
+            if (qsh_f32_bits_to_millilux(ev.data_bits[0], &mlux)) {
+                native_slpi_stats[10] = (int32_t)mlux;
+                native_slpi_stats[11] = native_slpi_stats[11] + 1;
+                native_slpi_stats[0] = 12;
+            }
+        } else if (gSlpiHasAccel && ev.data_count >= 3u && qsh_suid_eq(ev.src_suid, gSlpiAccelSuid)) {
+            const int32_t ax = slpiF32BitsToMilli(ev.data_bits[0]);
+            const int32_t ay = slpiF32BitsToMilli(ev.data_bits[1]);
+            const int32_t az = slpiF32BitsToMilli(ev.data_bits[2]);
+            native_slpi_accel[0] = ax;
+            native_slpi_accel[1] = ay;
+            native_slpi_accel[2] = az;
+            native_slpi_accel[3] = slpiAccelToOrientation(ax, ay, az);
+            native_slpi_accel[4] = native_slpi_accel[4] + 1;
+            native_slpi_stats[0] = 12;
+        }
+    }
+}
+
+static void slpiQrtrServlocRx(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from,
+                              const uint8_t *data, uint32_t length) {
+    static const char *const kSlpiSnsSvcs[] = {"qsh/sensor_pd", "sns/sensors", nullptr};
+    static const QcomPdDomain kDomains[] = {
+        {"msm/slpi/sensor_pd", 0x4au, kSlpiSnsSvcs},
+    };
+    uint8_t out[256];
+    const uint32_t n = qcom_servloc_answer(kDomains, 1, data, length, out, sizeof(out));
+    if (n) (void)qcom_qrtr_send_data(q, port, node, from, out, n);
+}
+
+static void slpiQrtrServiceHook(void *, QcomQrtr *, uint32_t service, uint32_t instance,
+                                uint32_t node, uint32_t port, int added) {
+    (void)instance;
+    if (!added) return;
+    const uint32_t cnt = (uint32_t)native_slpi_stats[12];
+    if (cnt < 16u) native_slpi_svcs[cnt] = service;
+    native_slpi_stats[12] = (int32_t)(cnt + 1u);
+    if (service == QSH_SNS_CLIENT_SVC_ID && !gSlpiSvc400Up) {
+        gSlpiSvc400Node = node;
+        gSlpiSvc400Port = port;
+        gSlpiSvc400Up = true;
+        native_slpi_stats[13] = (int32_t)node;
+        native_slpi_stats[14] = (int32_t)port;
+        if (native_slpi_stats[0] < 10) native_slpi_stats[0] = 10;
+        slpiQuerySensors();
+    }
+}
+
+static void slpiIpcrtrState(void *, QcomGlinkChannel *, int up) {
+    if (!up) return;
+    if (native_slpi_stats[0] < 9) native_slpi_stats[0] = 9;
+    qcom_qrtr_start(&gSlpiQrtr);
+}
+
+static void slpiIpcrtrRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    native_slpi_stats[8] = native_slpi_stats[8] + 1;
+    (void)qcom_qrtr_receive(&gSlpiQrtr, data, length);
+}
+
+static void slpiServiceGlink() {
+    if (!gSlpiGlinkStarted) return;
+    if (!gSlpiGlink.rx.data) {
+        uint32_t sz = 0;
+        if (volatile uint8_t *rx = slpiItem(kItemGlinkRx, &sz)) qcom_glink_set_rx(&gSlpiGlink, rx, sz);
+    }
+    qcom_glink_poll(&gSlpiGlink);
+    native_slpi_stats[6] = (int32_t)gSlpiGlink.rx_messages;
+    native_slpi_stats[7] = (int32_t)gSlpiGlink.tx_messages;
+    if (gSlpiGlink.version_agreed && native_slpi_stats[0] < 8) native_slpi_stats[0] = 8;
+}
+
+static void slpiBringUp() {
+    IOLog("[YUDI-SLPI] starting PAS %u (0x%llx + 0x%llx)\n", kPasSlpi, (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSlpiRemotePid, &gSlpiPart)) {
+        slpiFail(1, -2);
+        slpiNote("err: ", "no SMEM (0,3) partition");
+        return;
+    }
+    native_slpi_stats[0] = 1;
+
+    Image img = {};
+    int rc = openImage(img, "modem:slpi");
+    if (rc) {
+        slpiFail(2, rc);
+        slpiNote("err: ", "open modem:slpi failed");
+        return;
+    }
+    native_slpi_stats[4] = (int32_t)(img.size >> 10);
+    native_slpi_stats[0] = 2;
+
+    slpiServiceSmp2p();
+    if (gSlpiSlave != 0u) {
+        (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
+        gSlpiSlave = 0;
+    }
+
+    rc = slpiAllocItem(kSlpiItemOut, QCOM_SMP2P_ITEM_BYTES);
+    if (rc) { release(img); slpiFail(3, rc); slpiNote("err: ", "alloc smp2p out 481 failed"); return; }
+    volatile uint8_t *outItem = slpiItem(kSlpiItemOut, nullptr);
+    if (!outItem) { release(img); slpiFail(3, -2); return; }
+    qcom_smp2p_init_out(&gSlpiP2p, reinterpret_cast<volatile uint32_t *>(outItem), 0, kSlpiRemotePid);
+    gSlpiStopEntry = qcom_smp2p_add_entry(&gSlpiP2p, "master-kernel");
+    wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kSlpiIpccClient, QCOM_IPCC_SIGNAL_SMP2P));
+    wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kSlpiIpccClient, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    slpiKickSmp2p();
+    native_slpi_stats[0] = 3;
+
+    /* Proxy cx/mx rails (same phandles 0x93/0x94 as ADSP; gLcx/gLmx already resolved). */
+    if (gLcx.address && gLmx.address) {
+        uint32_t lcx = 0, lmx = 0;
+        if (!qcom_rpmh_level_index(&gLcx, 0x180u, &lcx) && !qcom_rpmh_level_index(&gLmx, 0x180u, &lmx)) {
+            (void)vote(lcx, lmx);
+        }
+    }
+    native_slpi_stats[0] = 4;
+
+    if ((rc = authenticateHeader(img, kPasSlpi, kSlpiBase)) || (rc = loadSegments(img, kSlpiBase, kSlpiSize))) {
+        (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
+        release(img);
+        slpiFail(5, rc);
+        slpiNote("err: ", "auth/load slpi failed");
+        return;
+    }
+    native_slpi_stats[0] = 5;
+
+    const uint64_t began = mach_absolute_time();
+    const ScmResult sr = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
+    release(img);
+    if (!scmOk(sr)) {
+        slpiFail(6, (int)(sr.x0 ? sr.x0 : (int64_t)sr.x1));
+        slpiNote("err: ", "PAS_AUTH_AND_RESET(12) failed");
+        return;
+    }
+    native_slpi_stats[0] = 6;
+
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+    while (!(gSlpiSlave & (kReady | kFatal)) && mach_absolute_time() < deadline) {
+        (void)pollIpccRegs();
+        slpiServiceSmp2p();
+        IOSleep(5);
+    }
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+    native_slpi_stats[5] = (int32_t)(ns / 1000000ULL);
+    if (!(gSlpiSlave & kReady) || (gSlpiSlave & kFatal)) {
+        slpiReadCrashReason();
+        slpiFail(7, (gSlpiSlave & kFatal) ? -5 : -60);
+        return;
+    }
+    native_slpi_stats[0] = 7;
+
+    rc = slpiAllocItem(kItemGlinkDesc, 32);
+    if (!rc) rc = slpiAllocItem(kItemGlinkTx, kGlinkFifo);
+    uint32_t txSz = 0;
+    volatile uint8_t *desc = slpiItem(kItemGlinkDesc, nullptr);
+    volatile uint8_t *txf = slpiItem(kItemGlinkTx, &txSz);
+    if (rc || !desc || !txf) {
+        slpiFail(8, rc ? rc : -2);
+        slpiNote("err: ", "alloc slpi glink items failed");
+        return;
+    }
+    volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
+    const QcomGlinkFifo tx = {&d[1], &d[0], txf, txSz};
+    const QcomGlinkFifo rx = {&d[3], &d[2], nullptr, 0};
+    qcom_glink_init(&gSlpiGlink, tx, rx, slpiKickGlink, nullptr);
+    gSlpiRxBuf = static_cast<uint8_t *>(IOMallocData(0x2000u * 4u));
+    if (!gSlpiRxBuf) { slpiFail(8, -12); return; }
+
+    qcom_qrtr_init(&gSlpiQrtr, 1u, slpiQrtrSendRaw, nullptr);
+    qcom_qrtr_set_service_hook(&gSlpiQrtr, slpiQrtrServiceHook, nullptr);
+    (void)qcom_qrtr_add_service(&gSlpiQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, 0x4000u, slpiQrtrServlocRx, nullptr);
+    (void)qcom_qrtr_add_service(&gSlpiQrtr, 0u, 0u, kSlpiQrtrPort, slpiQrtrSnsRx, nullptr);
+
+    static const QcomGlinkClient kGlue = {slpiIpcrtrState, slpiIpcrtrRx};
+    gSlpiIpcrtr = qcom_glink_channel(&gSlpiGlink, "IPCRTR", 0x2000u, 4u, gSlpiRxBuf, &kGlue, nullptr, 1);
+    gSlpiGlinkStarted = true;
+    slpiServiceGlink();
+    IOLog("[YUDI-SLPI] READY in %d ms! slave=0x%x glink_ver=%d\n",
+          native_slpi_stats[5], gSlpiSlave, gSlpiGlink.version_agreed);
+}
+
+static void yudi_slpi_tick() {
+    if (__atomic_load_n(&gSlpiStartReq, __ATOMIC_ACQUIRE) && !gSlpiBooted) {
+        gSlpiBooted = true;
+        slpiBringUp();
+    }
+    if (gSlpiBooted && native_slpi_stats[0] >= 7) {
+        slpiServiceSmp2p();
+        slpiServiceGlink();
+    }
+}
+
+}  // namespace
+
+extern "C" int yudi_slpi_launch(void) {
+    if (native_adsp_stats[0] < 12) return -19; /* ADSP/SMEM not initialized yet */
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gSlpiStartReq, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -17; /* EEXIST / already started */
+    wake(kEvGlink);
+    return 0;
+}
+
+#endif
