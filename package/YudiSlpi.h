@@ -385,9 +385,8 @@ static void slpiBringUp() {
     IOLog("[YUDI-SLPI] 5d:slpiLoadSegments(0x%llx, 0x%llx)\n", (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
     IOSleep(25);
     {
-        /* Use single-page 4 KiB bounce buffer to stay 100% safe against post-boot UFS DMA / VA fragmentation. */
+        /* 4 KiB single-page static bounce buffer + per-segment trace to pinpoint any faulting address/segment. */
         static uint8_t gSlpiBounce[4096] __attribute__((aligned(4096)));
-        bool probedFirst = false;
         unsigned loadedSegs = 0;
         rc = 0;
         for (unsigned i = 0; !rc && i < gSlpiImage.mdt.count; ++i) {
@@ -395,8 +394,13 @@ static void slpiBringUp() {
             uint64_t at = 0;
             if (!s.load) continue;
             if (qcom_mdt_place(&gSlpiImage.mdt, i, kSlpiBase, kSlpiSize, &at)) { rc = -7; break; }
+            IOLog("[YUDI-SLPI] seg=%u phys=0x%llx off=0x%llx fsz=0x%llx msz=0x%llx\n",
+                  i, (unsigned long long)(kSlpiBase + at), (unsigned long long)s.file_offset,
+                  (unsigned long long)s.file_size, (unsigned long long)s.memory_size);
+            IOSleep(20);
             for (uint64_t done = 0; !rc && done < s.memory_size;) {
-                const size_t n = (s.memory_size - done < 4096u) ? (size_t)(s.memory_size - done) : 4096u;
+                const size_t n = (s.memory_size - done < sizeof(gSlpiBounce))
+                    ? (size_t)(s.memory_size - done) : sizeof(gSlpiBounce);
                 const size_t file = (done < s.file_size)
                     ? ((s.file_size - done < n) ? (size_t)(s.file_size - done) : n)
                     : 0u;
@@ -404,40 +408,18 @@ static void slpiBringUp() {
                 const uint64_t page = phys & ~UINT64_C(4095);
                 const size_t off = (size_t)(phys - page);
                 const size_t span = (off + n + 4095u) & ~size_t(4095u);
-                if (!probedFirst) {
-                    IOLog("[YUDI-SLPI] 5d1:seg=%u at=0x%llx fsz=0x%llx msz=0x%llx phys=0x%llx\n",
-                          i, (unsigned long long)at, (unsigned long long)s.file_size,
-                          (unsigned long long)s.memory_size, (unsigned long long)phys);
-                    IOSleep(25);
-                }
                 if (file && sheng_fw_read(gSlpiImage.file, s.file_offset + done, gSlpiBounce, file)) { rc = -5; break; }
                 if (file < n) bzero(gSlpiBounce + file, n - file);
-                if (!probedFirst) {
-                    uint32_t w0 = 0;
-                    memcpy(&w0, gSlpiBounce, 4);
-                    IOLog("[YUDI-SLPI] 5d2:ufs_read OK first4=0x%08x\n", w0);
-                    IOSleep(25);
-                }
                 Window slice = {};
                 if (phys < kSlpiBase || phys - kSlpiBase > kSlpiSize || n > kSlpiSize - (phys - kSlpiBase) ||
                     !mapWindow(slice, page, span, kIOMapWriteCombineCache)) { rc = -12; break; }
-                if (!probedFirst) {
-                    IOLog("[YUDI-SLPI] 5d3:map OK va=0x%llx\n", (unsigned long long)(uintptr_t)slice.va);
-                    IOSleep(25);
-                    const uint32_t cur = *reinterpret_cast<volatile uint32_t *>(slice.va + off);
-                    IOLog("[YUDI-SLPI] 5d4:dram_rd=0x%08x\n", cur);
-                    IOSleep(25);
-                }
                 memcpy(const_cast<uint8_t *>(slice.va) + off, gSlpiBounce, n);
                 __asm__ volatile("dsb sy" ::: "memory");
-                if (!probedFirst) {
-                    IOLog("[YUDI-SLPI] 5d5:dram_wr OK\n");
-                    IOSleep(25);
-                    probedFirst = true;
-                }
                 unmap(slice);
                 done += n;
             }
+            IOLog("[YUDI-SLPI] seg=%u OK rc=%d\n", i, rc);
+            IOSleep(10);
             ++loadedSegs;
         }
         IOLog("[YUDI-SLPI] 5d6:done rc=%d segs=%u\n", rc, loadedSegs);
