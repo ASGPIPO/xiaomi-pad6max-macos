@@ -45,6 +45,7 @@ static uint32_t gSlpiSlave = 0;
 static QcomGlink gSlpiGlink = {};
 static QcomGlinkChannel *gSlpiIpcrtr = nullptr;
 static uint8_t *gSlpiRxBuf = nullptr;
+static Image gSlpiImage = {}; /* kept off kernel stack (QcomMdtImage is multi-KiB!) */
 static QcomQrtr gSlpiQrtr = {};
 static uint16_t gSlpiQmiTxn = 0;
 static uint32_t gSlpiSvc400Node = 0, gSlpiSvc400Port = 0;
@@ -286,7 +287,7 @@ static void slpiServiceGlink() {
 }
 
 static void slpiBringUp() {
-    IOLog("[YUDI-SLPI] starting PAS %u (0x%llx + 0x%llx)\n", kPasSlpi, (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
+    IOLog("[YUDI-SLPI] 1:smem_part(0,3)\n"); IOSleep(20);
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSlpiRemotePid, &gSlpiPart)) {
         slpiFail(1, -2);
         slpiNote("err: ", "no SMEM (0,3) partition");
@@ -294,16 +295,18 @@ static void slpiBringUp() {
     }
     native_slpi_stats[0] = 1;
 
-    Image img = {};
-    int rc = openImage(img, "modem:slpi");
+    IOLog("[YUDI-SLPI] 2:open modem:slpi\n"); IOSleep(20);
+    gSlpiImage = {};
+    int rc = openImage(gSlpiImage, "modem:slpi");
     if (rc) {
         slpiFail(2, rc);
         slpiNote("err: ", "open modem:slpi failed");
         return;
     }
-    native_slpi_stats[4] = (int32_t)(img.size >> 10);
+    native_slpi_stats[4] = (int32_t)(gSlpiImage.size >> 10);
     native_slpi_stats[0] = 2;
 
+    IOLog("[YUDI-SLPI] 3:smp2p fw_kb=%d reloc=%d segs=%u\n", native_slpi_stats[4], gSlpiImage.mdt.relocatable, gSlpiImage.mdt.count); IOSleep(20);
     slpiServiceSmp2p();
     if (gSlpiSlave != 0u) {
         (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
@@ -311,9 +314,9 @@ static void slpiBringUp() {
     }
 
     rc = slpiAllocItem(kSlpiItemOut, QCOM_SMP2P_ITEM_BYTES);
-    if (rc) { release(img); slpiFail(3, rc); slpiNote("err: ", "alloc smp2p out 481 failed"); return; }
+    if (rc) { release(gSlpiImage); slpiFail(3, rc); slpiNote("err: ", "alloc smp2p out 481 failed"); return; }
     volatile uint8_t *outItem = slpiItem(kSlpiItemOut, nullptr);
-    if (!outItem) { release(img); slpiFail(3, -2); return; }
+    if (!outItem) { release(gSlpiImage); slpiFail(3, -2); return; }
     qcom_smp2p_init_out(&gSlpiP2p, reinterpret_cast<volatile uint32_t *>(outItem), 0, kSlpiRemotePid);
     gSlpiStopEntry = qcom_smp2p_add_entry(&gSlpiP2p, "master-kernel");
     wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kSlpiIpccClient, QCOM_IPCC_SIGNAL_SMP2P));
@@ -321,6 +324,7 @@ static void slpiBringUp() {
     slpiKickSmp2p();
     native_slpi_stats[0] = 3;
 
+    IOLog("[YUDI-SLPI] 4:rails\n"); IOSleep(20);
     /* Proxy cx/mx rails (same phandles 0x93/0x94 as ADSP; gLcx/gLmx already resolved). */
     if (gLcx.address && gLmx.address) {
         uint32_t lcx = 0, lmx = 0;
@@ -330,18 +334,20 @@ static void slpiBringUp() {
     }
     native_slpi_stats[0] = 4;
 
-    if ((rc = authenticateHeader(img, kPasSlpi, kSlpiBase)) || (rc = loadSegments(img, kSlpiBase, kSlpiSize))) {
+    IOLog("[YUDI-SLPI] 5:auth+load PAS 12 -> 0x%llx\n", (unsigned long long)kSlpiBase); IOSleep(20);
+    if ((rc = authenticateHeader(gSlpiImage, kPasSlpi, kSlpiBase)) || (rc = loadSegments(gSlpiImage, kSlpiBase, kSlpiSize))) {
         (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
-        release(img);
+        release(gSlpiImage);
         slpiFail(5, rc);
         slpiNote("err: ", "auth/load slpi failed");
         return;
     }
     native_slpi_stats[0] = 5;
 
+    IOLog("[YUDI-SLPI] 6:PAS_AUTH_AND_RESET(12)\n"); IOSleep(20);
     const uint64_t began = mach_absolute_time();
     const ScmResult sr = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
-    release(img);
+    release(gSlpiImage);
     if (!scmOk(sr)) {
         slpiFail(6, (int)(sr.x0 ? sr.x0 : (int64_t)sr.x1));
         slpiNote("err: ", "PAS_AUTH_AND_RESET(12) failed");
