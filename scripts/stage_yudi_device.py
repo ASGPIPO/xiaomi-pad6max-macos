@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the Xiaomi Pad 6 Max 14 (yudi, SM8475) device tree for UniXNU builds.
+"""Stage the Xiaomi Pad 6 Max 14 (yudi) / Pad 6 Pro (liuqin) SM8475 device tree for UniXNU builds.
 
 Single source of truth shared by both GitHub-hosted (`build-yudi-xnu-oss.yml`)
 and self-hosted M1 Pro (`build-yudi-selfhosted.yml`) workflows.
@@ -392,27 +392,81 @@ git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
 commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
 """
 
-BOARD_TOML = """\
+LIUQIN_BOARD_EXTRA = """\
+[device_tree]
+source = "device:dts/liuqin.dts"
+include_dirs = ["device:dts"]
+
+[payload]
+volume = "LIUQINESP"
+size_mib = 160
+timeout = 1
+title = "macOS 27.3 (liuqin)"
+loader = "firmware"
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+dram_size = "0x80000000"
+packed_data_ramdisk = true
+persistent_data = true
+
+[payload.adt]
+owned_memory_size = "0x13FE00000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0x80000000:0x80000000"]
+
+[adt.defaults.u32]
+vmm-present = 1
+"""
+
+BOARDS = {
+    "yudi": {
+        "title": "Xiaomi Pad 6 Max 14 (yudi)",
+        "description": "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 with Adreno 730v3 Metal, SM8475 EPSS CpuFreq (4+3+1), NT36532 Touch, Buttons, Dual KTZ8866 Backlight, QcomDwc3 USB-C, Native Rotation, WCN6855 ath11k Wi-Fi",
+        "defconfig": "yudi_macos27_defconfig",
+        "first_lba": 3413504,
+        "last_lba": 61731834,
+        "data_volume_uuid": "79157BD4-6A8C-45D6-A0EB-11FEA89BDE46",
+        "extra": "",
+    },
+    "liuqin": {
+        "title": "Xiaomi Pad 6 Pro (liuqin)",
+        "description": "Xiaomi Pad 6 Pro (liuqin, SM8475): XNU 12377.121.6 macOS 27.3 with Adreno 730 Metal, NT36532 Touch, Buttons, Backlight, QcomDwc3 USB-C, WCN6855 ath11k Wi-Fi",
+        "defconfig": "liuqin_macos27_defconfig",
+        "first_lba": 13243904,
+        "last_lba": 19535359,
+        "data_volume_uuid": "81707CEC-DBFD-45BE-9BED-2F6419D29D4D",
+        "extra": LIUQIN_BOARD_EXTRA,
+    },
+}
+
+LIUQIN_DTS_FILES = ("liuqin.dts", "sm8475.dtsi")
+LIUQIN_NVT_FW = "novatek_nt36532_m81_fw_csot.bin"
+LIUQIN_NVT_SHA = "2582cf81d6eeb69b57cb8b18b2afe683e9cd7e20ed0be390e14ed75302b0c584"
+
+
+def board_toml(board: str) -> str:
+    b = BOARDS[board]
+    toml = f"""\
 schema_version = 2
 
 [board]
-name = "yudi"
+name = "{board}"
 soc = "SM8475"
 kit = "sheng"
 soc_source = "sm8550"
 os_profile = "macos-27.3-26C5035r"
-description = "Xiaomi Pad 6 Max 14 (yudi, SM8475 / CapeP 0x213): XNU 12377.121.6 macOS 27.3 with Adreno 730v3 Metal, SM8475 EPSS CpuFreq (4+3+1), NT36532 Touch, Buttons, Dual KTZ8866 Backlight, QcomDwc3 USB-C, Native Rotation, WCN6855 ath11k Wi-Fi"
+description = "{b['description']}"
 
 [components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "Adreno740", "AdrenoMetal", "VerifiedRoot"]
 
 [userdata]
-first_lba = 3413504
-last_lba = 61731834
+first_lba = {b['first_lba']}
+last_lba = {b['last_lba']}
 lba_bytes = 4096
 
 [kernel]
-defconfig = "yudi_macos27_defconfig"
+defconfig = "{b['defconfig']}"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 archives = [
@@ -434,8 +488,15 @@ archives = [
 ]
 """
 
-DEFCONFIG_TXT = """\
-# Xiaomi Pad 6 Max 14 (yudi) XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
+    if b["extra"]:
+        toml += "\n" + b["extra"]
+    return toml
+
+
+def defconfig_txt(board: str) -> str:
+    b = BOARDS[board]
+    txt = """\
+# TITLE XNU 12377.121.6 macOS 27.3 (26C5035r) defconfig
 # Security red line: NO signature/AMFI relaxation; CONFIG_XNU_NATIVE_AES stays unset.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
@@ -453,11 +514,12 @@ CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="UUID"
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_NATIVE_ADRENO=y
 CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
 """
+    return txt.replace("# TITLE ", f"# {b['title']} ", 1).replace('VOLUME_UUID="UUID"', f'VOLUME_UUID="{b["data_volume_uuid"]}"', 1)
 
 
 def apply_replacements(path: Path, repls: list[tuple[str, str]], label: str) -> bool:
@@ -502,6 +564,19 @@ def copy_tree_contents(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+def patch_liuqin_display(script: Path) -> None:
+    txt = script.read_text(encoding="utf-8")
+    if LIUQIN_NVT_FW in txt:
+        return
+    old_fw = "novatek_nt36532_m80_fw_csot.bin"
+    old_sha = "ae80f4f83041fb763293acc4cde7f656fcbacc5b566c3fe64f362dd8c8d7aae4"
+    old_dpi = "const uint32_t dotsPerInch=242;"
+    assert txt.count(old_fw) == 2 and txt.count(old_sha) == 1 and txt.count(old_dpi) == 1, script
+    txt = txt.replace(old_fw, LIUQIN_NVT_FW).replace(old_sha, LIUQIN_NVT_SHA)
+    txt = txt.replace(old_dpi, "const uint32_t dotsPerInch=309;")
+    script.write_text(txt, encoding="utf-8")
+
+
 def stage_device(
     ws_root: Path,
     yudi_lab: Path,
@@ -510,10 +585,12 @@ def stage_device(
     linux_ath11k: Path | None,
     build_ath11k: bool = True,
     github_env: Path | None = None,
+    board: str = "yudi",
 ) -> Path:
-    yudi_dev = ws_root / "yudi-device"
-    if yudi_dev.exists():
-        shutil.rmtree(yudi_dev)
+    cfg = BOARDS[board]
+    dev = ws_root / f"{board}-device"
+    if dev.exists():
+        shutil.rmtree(dev)
     for sub in (
         "configs",
         "scripts/policies/macos-27.3-26C5035r",
@@ -522,12 +599,12 @@ def stage_device(
         "drivers",
         "firmware/novatek",
     ):
-        (yudi_dev / sub).mkdir(parents=True, exist_ok=True)
+        (dev / sub).mkdir(parents=True, exist_ok=True)
 
-    copy_tree_contents(sheng_dir / "package", yudi_dev / "package")
-    copy_tree_contents(sheng_dir / "patches" / "xnu-12377", yudi_dev / "patches" / "xnu-12377")
-    (yudi_dev / "patches" / "xnu-12377" / "sheng-wifi-association-event.patch").unlink(missing_ok=True)
-    series = yudi_dev / "patches" / "xnu-12377" / "series"
+    copy_tree_contents(sheng_dir / "package", dev / "package")
+    copy_tree_contents(sheng_dir / "patches" / "xnu-12377", dev / "patches" / "xnu-12377")
+    (dev / "patches" / "xnu-12377" / "sheng-wifi-association-event.patch").unlink(missing_ok=True)
+    series = dev / "patches" / "xnu-12377" / "series"
     if series.is_file():
         lines = [ln for ln in series.read_text().splitlines() if "sheng-wifi-association-event.patch" not in ln]
         series.write_text("\n".join(lines) + "\n")
@@ -535,11 +612,11 @@ def stage_device(
     for drv in ("ShengHidInput", "QcomDwc3", "QcaBluetooth"):
         src_drv = sheng_dir / "drivers" / drv
         if src_drv.is_dir():
-            shutil.copytree(src_drv, yudi_dev / "drivers" / drv, dirs_exist_ok=True)
+            shutil.copytree(src_drv, dev / "drivers" / drv, dirs_exist_ok=True)
 
     pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
     if pol_src.is_dir():
-        copy_tree_contents(pol_src, yudi_dev / "scripts" / "policies" / "macos-27.3-26C5035r")
+        copy_tree_contents(pol_src, dev / "scripts" / "policies" / "macos-27.3-26C5035r")
 
     for js in (
         "legacy-display-26C5035r.json",
@@ -549,42 +626,47 @@ def stage_device(
         "usb-xdci-26C5035r.json",
         "usb-xhci-26C5035r.json",
     ):
-        shutil.copy2(sheng_dir / "scripts" / js, yudi_dev / "scripts" / js)
+        shutil.copy2(sheng_dir / "scripts" / js, dev / "scripts" / js)
 
     pkg_src = yudi_lab / "package"
     for pat in ("Yudi*.c", "Yudi*.cpp", "Yudi*.h"):
         for f in pkg_src.glob(pat):
-            shutil.copy2(f, yudi_dev / "package" / f.name)
+            shutil.copy2(f, dev / "package" / f.name)
     for extra in ("AksDiagExport.h", "FairPlayIdentity.cpp", "FairPlayIdentity.h", "BootWatchdogPolicy.c"):
-        shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
+        shutil.copy2(pkg_src / extra, dev / "package" / extra)
 
-    shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
+    shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
 
     for sc in ("build-yudi-legacy-display-27.py", "build-yudi-adreno730-kits.py", "build-yudi-ath11k.py"):
-        dst = yudi_dev / "scripts" / sc
+        dst = dev / "scripts" / sc
         shutil.copy2(yudi_lab / "scripts" / sc, dst)
         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    shutil.copytree(yudi_lab / "scripts" / "yudi_patches", yudi_dev / "scripts" / "yudi_patches", dirs_exist_ok=True)
+    shutil.copytree(yudi_lab / "scripts" / "yudi_patches", dev / "scripts" / "yudi_patches", dirs_exist_ok=True)
 
-    patch_gpu_sources(yudi_dev, unixnu_dir)
+    patch_gpu_sources(dev, unixnu_dir)
+    if board == "liuqin":
+        (dev / "dts").mkdir()
+        for name in LIUQIN_DTS_FILES:
+            shutil.copy2(yudi_lab / "liuqin" / "dts" / name, dev / "dts" / name)
+        patch_liuqin_display(dev / "scripts" / "build-yudi-legacy-display-27.py")
 
     # Branding: report WCN6855 (SM8475 ath11k) instead of upstream sheng's WCN7850
     for rel, old_s, new_s in (
         ("package/WifiAwdlCore.h", 'static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";', 'static const char kHwVer[] SHENG_AWDL_DC = "WCN6855";'),
         ("package/WifiNet.cpp", 'type == kDriverVersion ? "nativewifi 1" : "WCN7850";', 'type == kDriverVersion ? "nativewifi 1" : "WCN6855";'),
     ):
-        p = yudi_dev / rel
+        p = dev / rel
         if p.is_file():
             apply_replacements(p, [(old_s, new_s)], rel)
 
-    (yudi_dev / "package" / "BootDiagExport.c").write_text(BOOT_DIAG_EXPORT_C, encoding="utf-8")
-    diag_py = yudi_dev / "scripts" / "build-yudi-diag-stubs.py"
+    (dev / "package" / "BootDiagExport.c").write_text(BOOT_DIAG_EXPORT_C, encoding="utf-8")
+    diag_py = dev / "scripts" / "build-yudi-diag-stubs.py"
     diag_py.write_text(DIAG_STUBS_PY, encoding="utf-8")
     diag_py.chmod(diag_py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    (yudi_dev / "feeds.toml").write_text(FEEDS_TOML, encoding="utf-8")
-    (yudi_dev / "board.toml").write_text(BOARD_TOML, encoding="utf-8")
-    (yudi_dev / "configs" / "yudi_macos27_defconfig").write_text(DEFCONFIG_TXT, encoding="utf-8")
+    (dev / "feeds.toml").write_text(FEEDS_TOML, encoding="utf-8")
+    (dev / "board.toml").write_text(board_toml(board), encoding="utf-8")
+    (dev / "configs" / cfg["defconfig"]).write_text(defconfig_txt(board), encoding="utf-8")
 
     if build_ath11k:
         assert linux_ath11k is not None, "--linux-ath11k required when building YudiAth11k"
@@ -609,13 +691,14 @@ def stage_device(
                 fh.write(f"YUDI_ATH12K_INC={inc}\n")
         print(f"Built YudiAth11k: {obj}")
 
-    print(f"Staged yudi-device cleanly at {yudi_dev}")
-    return yudi_dev
+    print(f"Staged {board}-device cleanly at {dev}")
+    return dev
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ws-root", type=Path, default=Path.cwd())
+    ap.add_argument("--board", choices=sorted(BOARDS), default="yudi")
     ap.add_argument("--yudi-lab", type=Path, default=None)
     ap.add_argument("--sheng", type=Path, default=None)
     ap.add_argument("--unixnu", type=Path, default=None)
@@ -633,6 +716,7 @@ def main() -> int:
         linux_ath11k=(args.linux_ath11k or ws / "linux-ath11k").resolve() if not args.skip_ath11k else None,
         build_ath11k=not args.skip_ath11k,
         github_env=Path(gh_env_str) if gh_env_str else None,
+        board=args.board,
     )
     return 0
 
