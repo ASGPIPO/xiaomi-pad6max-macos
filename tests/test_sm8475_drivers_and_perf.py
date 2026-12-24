@@ -235,16 +235,26 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
                 else if (!strncmp(name, "hmtnv", 5) && nlen >= 11 && hex_digit(name[5]) && hex_digit(name[6])) nv = name + 7;
                 if (!nv) return false;
+                if (nv[0] == 'g') nv++;
                 if (!strcmp(nv, ".bin")) return true;
-                if (nv[0] != '.' || nv[1] != 'b') return false;
-                size_t elen = strlen(nv + 2);
+                if (nv[0] != '.') return false;
+                if (nv[1] == 'b') {
+                    size_t elen = strlen(nv + 2);
+                    if (elen < 2 || elen > 4) return false;
+                    for (size_t i = 2; nv[i]; i++) if (!hex_digit(nv[i])) return false;
+                    return true;
+                }
+                size_t elen = strlen(nv + 1);
                 if (elen < 2 || elen > 4) return false;
-                for (size_t i = 2; nv[i]; i++) if (!hex_digit(nv[i])) return false;
+                for (size_t i = 1; nv[i]; i++) if (!hex_digit(nv[i])) return false;
                 return true;
             }
             int main(void) {
                 assert(firmware_name("qca/hpbtfw21.tlv"));
                 assert(firmware_name("qca/hpnv21.bin"));
+                assert(firmware_name("qca/hpnv21g.bin"));
+                assert(firmware_name("qca/hpnv21g.b8c"));
+                assert(firmware_name("qca/hpnv21g.301"));
                 assert(firmware_name("qca/hpnv21.b111"));
                 assert(firmware_name("qca/hpnv21.ba0"));
                 assert(firmware_name("qca/hmtbtfw20.tlv"));
