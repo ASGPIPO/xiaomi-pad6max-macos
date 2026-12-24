@@ -1,8 +1,15 @@
-name: yudi macOS 27.3 (26C5035r) Open-Source XNU Kernel Build
+name: yudi/liuqin macOS 27.3 (26C5035r) Open-Source XNU Kernel Build
 
 on:
   workflow_dispatch:
     inputs:
+      board:
+        description: Device board (yudi = Xiaomi Pad 6 Max 14, liuqin = Xiaomi Pad 6 Pro)
+        type: choice
+        options:
+          - yudi
+          - liuqin
+        default: yudi
       core_ref:
         description: UniXNU core branch or commit
         type: string
@@ -23,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: yudi-xnu-12377-${{ github.ref }}
+  group: ${{ inputs.board }}-xnu-12377-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -59,6 +66,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 300
     env:
+      BOARD: ${{ inputs.board }}
       HOMEBREW_NO_AUTO_UPDATE: 1
       UNIXNU_IPSW_JOBS: 16
       UNIXNU_XNU_TARGET: macosx
@@ -126,7 +134,7 @@ jobs:
               subprocess.check_output(["xcodebuild", "-version"])
               + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
           )
-          key = "yudi-macos27-xnu12377-oss-v1-" + hashlib.sha256(version).hexdigest()[:16]
+          key = os.environ["BOARD"] + "-vvaqo44-nbt30769-wmq-i0-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
               out.write(f"key={key}\n")
           PY
@@ -139,12 +147,8 @@ jobs:
           restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
           path: |
             UniXNU/out/feeds
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
 
-      - name: Stage yudi macOS 27.3 (26C5035r) device definition
+      - name: Stage ${{ inputs.board }} macOS 27.3 (26C5035r) device definition
         run: |
           set -euo pipefail
           git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi
@@ -154,14 +158,14 @@ jobs:
           if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ] || [ ! -f linux-ath11k/drivers/soc/qcom/qmi_interface.c ] || [ ! -f linux-ath11k/lib/rbtree.c ]; then
             git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
           fi
-          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD"
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD" --board "$BOARD"
 
       - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
         working-directory: UniXNU
         run: |
           set -euo pipefail
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
-          ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
+          ./unixnu defconfig "$BOARD"_macos27_defconfig -D "../$BOARD-device" --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
 
@@ -175,7 +179,7 @@ jobs:
         if: always()
         run: |
           mkdir -p artifacts
-          OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27"
+          OUT_DIR="UniXNU/out/$BOARD/macos-27.3-26C5035r/${BOARD}_macos27"
           if [ -d "$OUT_DIR" ]; then
             find "$OUT_DIR" -maxdepth 6 \( -name "mach.development.bcm2837.unstripped.noctf" -o -name "xnu-inputs.json" \) -type f -print0 \
               | xargs -0 -I{} cp -v "{}" artifacts/ || true
@@ -187,7 +191,7 @@ jobs:
         if: ${{ steps.build-kernel.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: yudi-xnu-12377-oss-unprelinked
+          name: ${{ inputs.board }}-xnu-12377-oss-unprelinked
           path: artifacts/
           retention-days: 7
 
@@ -195,10 +199,10 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: yudi-xnu-build-logs
+          name: ${{ inputs.board }}-xnu-build-logs
           path: |
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/logs/*.log
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/logs/*.log
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/xnu-inputs.json
           retention-days: 3
 
       - name: Save feeds and kernel build cache
@@ -208,7 +212,7 @@ jobs:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/xnu-inputs.json
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/tree/.cache/xnu-work
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/tree/.cache/fakeroot
+            UniXNU/out/${{ inputs.board }}/macos-27.3-26C5035r/${{ inputs.board }}_macos27/tree/build/xnu
