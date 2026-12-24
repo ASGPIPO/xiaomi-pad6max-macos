@@ -1460,8 +1460,8 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
     return ok;
 }
 ''')
-    # SM8475 Apps SMMU: only EL1 non-secure context banks < 28 are accessible; dynamically pick a free bank in 21..27
-    # (never hardcode a single bank like 26 that may be TZ/HYP-owned or collide with Audio/CDC/Wi-Fi).
+    # SM8475 Apps SMMU: only EL1 non-secure context banks < 24 are live-verified (21=Wi-Fi, 22=Audio bypass, 23=CDC).
+    # First reuse any existing VA64 bypass bank in 21..23 (e.g. Audio bank 22), otherwise pick an unused bank in 21..23.
     smmu_bypass_h = (KITS / 'SmmuBypass.h').read_text()
     require('if (count > 128) count = 128;' in smmu_bypass_h and 'p.bank = banks - 1;' in smmu_bypass_h,
             'SmmuBypass.h missing expected SM8550 bank selection')
@@ -1476,20 +1476,29 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
         '        if (((s2cr0 >> 16) & 3u) == 0u) {\n'
         '            unsigned b0 = s2cr0 & 127u;\n'
         '            used_banks[b0 / 64u] |= 1ull << (b0 % 64u);\n'
-        '            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 28u) {\n'
+        '            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 24u) {\n'
         '                p.bank = b0;\n'
         '            }\n'
         '        }\n'
         '    }\n'
         '    if (p.bank == 0u) {\n'
         '        unsigned chosen_b = 0xffffffffu;\n'
-        '        for (unsigned b = 21u; b < banks && b < 28u; ++b) {\n'
-        '            if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n'
-        '            if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n'
-        '            chosen_b = b;\n'
-        '            break;\n'
+        '        /* Prefer sharing an already-configured VA64 bypass bank in 21..23 (e.g. YudiAudio bank 22). */\n'
+        '        for (unsigned b = 21u; b < banks && b < 24u; ++b) {\n'
+        '            uint32_t s0 = io->rd(io->ctx, (p.pages + b) * 4096u);\n'
+        '            uint32_t c0 = io->rd(io->ctx, 0x1000u + 4u * b);\n'
+        '            uint32_t a0 = io->rd(io->ctx, 0x1800u + 4u * b);\n'
+        '            if (s0 == 0u && c0 == 0x10000u && (a0 & ~1u) == 0u && (a0 & 1u)) { chosen_b = b; break; }\n'
         '        }\n'
-        '        if (chosen_b == 0xffffffffu) { p.error = "no free SM8475 EL1 bypass bank (<28)"; return p; }\n'
+        '        if (chosen_b == 0xffffffffu) {\n'
+        '            for (unsigned b = 21u; b < banks && b < 24u; ++b) {\n'
+        '                if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n'
+        '                if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n'
+        '                chosen_b = b;\n'
+        '                break;\n'
+        '            }\n'
+        '        }\n'
+        '        if (chosen_b == 0xffffffffu) { p.error = "no free/bypass SM8475 EL1 bank (21..23)"; return p; }\n'
         '        p.bank = chosen_b;\n'
         '    }\n',
         1,
@@ -1555,7 +1564,63 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
         ('0x52018', '0x62018'),
         ('0x1e754', '0x2e610'),
         ('if(bt.wrapper.va[1]<0x20050000)return -ENOTSUP;',
-         'if(bt.wrapper.va[1]<0x20000000)return -ENOTSUP;'),
+         'IOLog("[YUDI-BT] J:qup_ver=0x%x proto=0x%x vote=0x%x\\n", bt.wrapper.va[1], urd(nullptr,0x68), grd(nullptr,0x62010)); IOSleep(30);\n'
+         '    if(bt.wrapper.va[1]<0x20000000)return -ENOTSUP;'),
+        ('int resources() {\n'
+         '    if(bt.resources)return 0;\n'
+         '    if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,SM8550_UART14_BASE,0x4000) ||\n'
+         '        !map(bt.wrapper,SM8550_QUP2_BASE,0x2000) || !map(bt.tlmm,0xf100000,0x60000) || !map(bt.smmu,0x15000000,0xd0000))return -ENOMEM;\n'
+         '    if(!address())return -ENOENT;\n'
+         '    const IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous)|static_cast<IOOptionBits>(kIOMemoryMapperNone);\n'
+         '    if(!bt.dma)bt.dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,kDmaBytes,4096);\n'
+         '    if(!bt.dma)return -ENOMEM;\n'
+         '    IOByteCount contiguous=0;\n'
+         '    uint64_t pa=bt.dma->getPhysicalSegment(0,&contiguous,kIOMemoryMapperNone);\n'
+         '    if(!pa || contiguous<kDmaBytes)return -EIO;\n'
+         '    AppsSmmuLock guard;if(!guard.ready())return -ENOMEM;\n'
+         '    struct smmu_io io={nullptr,srd,swr};\n'
+         '    bt.domain=smmu_plan_bypass(&io,SM8550_QUP2_SID,pa,kDmaBytes);\n'
+         '    const char *error=bt.domain.error?bt.domain.error:smmu_configure_bypass(&io,&bt.domain,SM8550_QUP2_SID);',
+         'int resources() {\n'
+         '    if(bt.resources)return 0;\n'
+         '    IOLog("[YUDI-BT] B:map MMIO\\n"); IOSleep(30);\n'
+         '    if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,SM8550_UART14_BASE,0x4000) ||\n'
+         '        !map(bt.wrapper,SM8550_QUP2_BASE,0x2000) || !map(bt.tlmm,0xf100000,0x60000) || !map(bt.smmu,0x15000000,0xd0000))return -ENOMEM;\n'
+         '    IOLog("[YUDI-BT] C:address\\n"); IOSleep(30);\n'
+         '    if(!address())return -ENOENT;\n'
+         '    IOLog("[YUDI-BT] D:dma alloc\\n"); IOSleep(30);\n'
+         '    const IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous)|static_cast<IOOptionBits>(kIOMemoryMapperNone);\n'
+         '    if(!bt.dma)bt.dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,kDmaBytes,4096);\n'
+         '    if(!bt.dma || bt.dma->prepare()!=kIOReturnSuccess)return -ENOMEM;\n'
+         '    IOByteCount contiguous=0;\n'
+         '    uint64_t pa=bt.dma->getPhysicalSegment(0,&contiguous,kIOMemoryMapperNone);\n'
+         '    if(!pa || contiguous<kDmaBytes)return -EIO;\n'
+         '    IOLog("[YUDI-BT] E:smmu pa=0x%llx\\n", (unsigned long long)pa); IOSleep(30);\n'
+         '    AppsSmmuLock guard;if(!guard.ready())return -ENOMEM;\n'
+         '    struct smmu_io io={nullptr,srd,swr};\n'
+         '    bt.domain=smmu_plan_bypass(&io,SM8550_QUP2_SID,pa,kDmaBytes);\n'
+         '    IOLog("[YUDI-BT] E2:plan slot=%u bank=%u reuse=%d ready=%d err=%s\\n", bt.domain.slot, bt.domain.bank, bt.domain.reuse, bt.domain.bank_ready, bt.domain.error?bt.domain.error:"ok"); IOSleep(30);\n'
+         '    const char *error=bt.domain.error?bt.domain.error:smmu_configure_bypass(&io,&bt.domain,SM8550_QUP2_SID);'),
+        ('    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;',
+         '    IOLog("[YUDI-BT] F:wcn_power_get\\n"); IOSleep(30);\n'
+         '    e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;\n'
+         '    IOLog("[YUDI-BT] G:pins+gpll0+serclk\\n"); IOSleep(30);'),
+        ('    e=stopEngine();if(e)return e;\n'
+         '    e=prepareEngine();if(e)return e;\n'
+         '    if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}\n'
+         '    if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}\n'
+         '    if(bt.log>=2){e=loopbackCheck();if(e)return e;}\n'
+         '    pin(kBtEnable,kBtEnableCfg,1);IOSleep(60);',
+         '    IOLog("[YUDI-BT] K:stop+prep\\n"); IOSleep(30);\n'
+         '    e=stopEngine();if(e)return e;\n'
+         '    e=prepareEngine();if(e)return e;\n'
+         '    IOLog("[YUDI-BT] M:spi_attach %u + share 240\\n", SM8550_UART14_INTID); IOSleep(30);\n'
+         '    if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}\n'
+         '    if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}\n'
+         '    IOLog("[YUDI-BT] N:loopback\\n"); IOSleep(30);\n'
+         '    if(bt.log>=2){e=loopbackCheck();if(e)return e;}\n'
+         '    IOLog("[YUDI-BT] O:bt_en=1 + qbt_boot\\n"); IOSleep(30);\n'
+         '    pin(kBtEnable,kBtEnableCfg,1);IOSleep(60);'),
         ('    if(wifi>=2) {\n'
          '        uint64_t end=nowNs(nullptr)+15000000000ULL;\n'
          '        while(nowNs(nullptr)<end) {\n'
@@ -1620,7 +1685,6 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
          'extern "C" int yudi_bt_launch(unsigned logLevel) {\n'
          '    uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return -EALREADY;\n'
          '    native_bluetooth_stats[0]=1;\n'
-         '    if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;return -ENOENT;}\n'
          '    bt.log=logLevel;\n'
          '    if(bt.log>=2 && !native_bluetooth_boot_text)native_bluetooth_boot_text=static_cast<char *>(IOMallocData(8192));\n'
          '    thread_t thread=nullptr;\n'

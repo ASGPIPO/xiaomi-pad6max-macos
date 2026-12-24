@@ -133,20 +133,28 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "        if (((s2cr0 >> 16) & 3u) == 0u) {\n"
             "            unsigned b0 = s2cr0 & 127u;\n"
             "            used_banks[b0 / 64u] |= 1ull << (b0 % 64u);\n"
-            "            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 28u) {\n"
+            "            if ((((smr0 ^ stream) & 0xffffu & ~((smr0 >> 16) & 0x7fffu)) == 0u) && b0 < 24u) {\n"
             "                p.bank = b0;\n"
             "            }\n"
             "        }\n"
             "    }\n"
             "    if (p.bank == 0u) {\n"
             "        unsigned chosen_b = 0xffffffffu;\n"
-            "        for (unsigned b = 21u; b < banks && b < 28u; ++b) {\n"
-            "            if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n"
-            "            if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n"
-            "            chosen_b = b;\n"
-            "            break;\n"
+            "        for (unsigned b = 21u; b < banks && b < 24u; ++b) {\n"
+            "            uint32_t s0 = io->rd(io->ctx, (p.pages + b) * 4096u);\n"
+            "            uint32_t c0 = io->rd(io->ctx, 0x1000u + 4u * b);\n"
+            "            uint32_t a0 = io->rd(io->ctx, 0x1800u + 4u * b);\n"
+            "            if (s0 == 0u && c0 == 0x10000u && (a0 & ~1u) == 0u && (a0 & 1u)) { chosen_b = b; break; }\n"
             "        }\n"
-            "        if (chosen_b == 0xffffffffu) { p.error = \"no free SM8475 EL1 bypass bank (<28)\"; return p; }\n"
+            "        if (chosen_b == 0xffffffffu) {\n"
+            "            for (unsigned b = 21u; b < banks && b < 24u; ++b) {\n"
+            "                if ((used_banks[b / 64u] >> (b % 64u)) & 1ull) continue;\n"
+            "                if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;\n"
+            "                chosen_b = b;\n"
+            "                break;\n"
+            "            }\n"
+            "        }\n"
+            "        if (chosen_b == 0xffffffffu) { p.error = \"no free/bypass SM8475 EL1 bank (21..23)\"; return p; }\n"
             "        p.bank = chosen_b;\n"
             "    }\n",
             1,
@@ -170,26 +178,30 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                     regs[0x20 / 4] = (1u << 30) | 128u;
                     regs[0x24 / 4] = (3u << 28) | 80u;
                     regs[0x28 / 4] = (1u << 12) | (1u << 8) | (1u << 4) | 1u; // 36-bit
-                    // Mark banks 21 (Wi-Fi), 22 (Audio), 23 (CDC) as used via SMR/S2CR
+                    // Mark banks 21 (Wi-Fi Stage-1), 22 (Audio VA64 bypass), 23 (CDC Stage-1)
                     regs[(0x800 + 0) / 4] = 0x80000000u | 0x1c01u; regs[(0xc00 + 0) / 4] = 21u;
+                    regs[((16 + 21) * 4096) / 4] = 1u; // bank 21 active Stage-1
                     regs[(0x800 + 4) / 4] = 0x80000000u | 0x1801u; regs[(0xc00 + 4) / 4] = 22u;
+                    regs[(0x1000 + 4 * 22) / 4] = 0x10000u; regs[(0x1800 + 4 * 22) / 4] = 1u; // bank 22 VA64 bypass!
                     regs[(0x800 + 8) / 4] = 0x80000000u | 0x0000u; regs[(0xc00 + 8) / 4] = 23u;
+                    regs[((16 + 23) * 4096) / 4] = 0x21u; // bank 23 active Stage-1
 
                     struct smmu_io io = {NULL, rd, wr};
                     struct smmu_plan p = smmu_plan_bypass(&io, 0x483u, 0x840000000ULL, 32768u);
                     assert(p.error == NULL);
-                    assert(p.bank == 24u);
+                    assert(p.bank == 22u);
+                    assert(p.bank_ready == 1);
                     assert(p.slot == 3u);
                     const char *err = smmu_configure_bypass(&io, &p, 0x483u);
                     assert(err == NULL);
                     assert(regs[(0x800 + 12) / 4] == (0x80000000u | 0x0483u));
-                    assert(regs[(0xc00 + 12) / 4] == 24u);
+                    assert(regs[(0xc00 + 12) / 4] == 22u);
 
-                    // Second call for SID 0x483 must reuse bank 24 and slot 3
+                    // Second call for SID 0x483 must reuse bank 22 and slot 3
                     struct smmu_plan p2 = smmu_plan_bypass(&io, 0x483u, 0x840000000ULL, 32768u);
                     assert(p2.error == NULL);
                     assert(p2.reuse == 1);
-                    assert(p2.bank == 24u);
+                    assert(p2.bank == 22u);
                     assert(p2.slot == 3u);
 
                     // Verify QUP2 SE5 vote preserves Audio I2C bits (SE0 bit 4 + SE2 bit 6 + core/AHB 0xf)
